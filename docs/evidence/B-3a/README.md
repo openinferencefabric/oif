@@ -153,7 +153,8 @@ headline (35 ms at 16 users, -40% at 64) came from the warm cache (01) and the c
 points), vllm and dynamo-vllm; 1 request error in all; `attrib.py` on each. Mean values per point.
 
 - **The engine core takes the same time on both stacks.** Queue and prefill (`vllm:request_queue_time_seconds`,
-  `vllm:request_prefill_time_seconds`) agree within 0.5 ms at every open-loop point; ITL within 0.06 ms.
+  `vllm:request_prefill_time_seconds`) agree within 0.5 ms at 16 of the 18 open-loop pairs; Dynamo's are 0.75 and
+  1.9 ms longer on the W7900 d256 at 8 and 12 requests/s. Client ITL within 0.11 ms.
 - **The whole saving is outside the engine core and grows with the prompt.** Client TTFT minus (queue + prefill),
   vllm / dynamo-vllm in ms at 4 requests/s: A6000 d256 5.6 / 4.8, chat 7.0 / 5.5, p1k 6.9 / 4.7; W7900 d256 6.4 /
   5.8, chat 8.3 / 7.1, p1k 8.6 / 6.4. Differences across all rates: about 0.5 ms at 128 prompt tokens, 1.2-1.6 ms at
