@@ -146,3 +146,29 @@ Dynamo minus plain vLLM, milliseconds, at 4 / 8 / 12 requests/s:
 Consequence for the document: the steady, explainable difference is a TTFT saving of about 2 ms per 1K prompt tokens
 in the frontend, invisible next to prefill of long prompts on a large model (03: 8B prefill within 1%). The B-1b/B-2
 headline (35 ms at 16 users, -40% at 64) came from the warm cache (01) and the closed loop's waves (00, 03).
+
+## 05: trace pass, where Dynamo's open-loop saving comes from (2026-11-29)
+
+`oif bench --trace` with the poisson profile on both GPUs (36 points) and the decode profile on the A6000 (24
+points), vllm and dynamo-vllm; 1 request error in all; `attrib.py` on each. Mean values per point.
+
+- **The engine core takes the same time on both stacks.** Queue and prefill (`vllm:request_queue_time_seconds`,
+  `vllm:request_prefill_time_seconds`) agree within 0.5 ms at every open-loop point; ITL within 0.06 ms.
+- **The whole saving is outside the engine core and grows with the prompt.** Client TTFT minus (queue + prefill),
+  vllm / dynamo-vllm in ms at 4 requests/s: A6000 d256 5.6 / 4.8, chat 7.0 / 5.5, p1k 6.9 / 4.7; W7900 d256 6.4 /
+  5.8, chat 8.3 / 7.1, p1k 8.6 / 6.4. Differences across all rates: about 0.5 ms at 128 prompt tokens, 1.2-1.6 ms at
+  512, 1.9-2.3 ms at 1024; at 12 requests/s the 128- and 512-token shapes come out even on two pairs.
+- **What sits there.** vLLM 0.33.0 stamps a request's arrival when its renderer starts, before the chat template and
+  tokenizing (`vllm/renderers/base.py`, `render_chat`), and runs both in its Python API server. Dynamo's frontend does
+  them in Rust and passes token ids to its worker: its whole tokenize step measures 0.1-0.5 ms per request
+  (`dynamo_frontend_tokenize_seconds`), flat across prompt lengths. Dynamo's worker also turns vLLM's detokenizer off
+  (`detokenize=False`; the frontend detokenizes). A saving that grows by about 2 ms per 1K prompt tokens, outside an
+  identical core, fits the prompt's preprocessing in vLLM's Python path; vLLM has no per-stage metric to split
+  template, tokenizing and hand-off, so this is the best-supported explanation, not a measured split.
+- **Correction to `attrib.py` (and B-1b's reading):** its docstring said vLLM's engine TTFT starts after the chat
+  template and tokenizing. In vLLM 0.33.0 it starts before them, so for `vllm serve` they sat in "output path", not
+  in "api layer". Stacks are compared on client TTFT minus core.
+- **The A6000 decode point at 8 users (closed loop),** where Dynamo's TTFT p99 was about 42 ms at all three answer
+  lengths: Dynamo's api layer there is 3.6-5.6 ms against vLLM's 0.7-1.4 ms at d256 and d1k (0.9 against -2.2 at
+  d2k), and its core 1.4-2.0 ms longer: eight requests that restart together reach the frontend together. Not seen
+  with Poisson arrivals; the 42 ms tail itself is not explained by these means.

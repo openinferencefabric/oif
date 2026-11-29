@@ -8,15 +8,19 @@ For every traced point (DIR/raw/<rep>/<model>/<stack>/<workload>/c<N>/) it reads
 and writes DIR/attrib.csv (one row per point) and DIR/attrib-profiles.txt (where each process spends its samples).
 
   client TTFT     AIPerf, what a user sees (results.jsonl)
-  engine TTFT     vllm:time_to_first_token_seconds: from the request reaching vLLM's engine client (after the API
-                  layer rendered the chat template and tokenized) to the first token leaving the output processor
+  engine TTFT     vllm:time_to_first_token_seconds: from vLLM's arrival_time to the first token leaving the output
+                  processor. vLLM 0.33.0 stamps arrival_time when its renderer starts (renderers/base.py
+                  render_chat), before the chat template and tokenizing: for vllm serve those are inside engine TTFT
+                  (and so inside "output path"); Dynamo's worker gets token ids from its frontend, so for Dynamo
+                  they are in the api layer. Compare stacks on client TTFT - core (everything outside the core).
   frontend TTFT   dynamo_frontend_time_to_first_token_seconds (Dynamo stacks only)
   queue, prefill  vllm:request_queue_time_seconds, vllm:request_prefill_time_seconds (engine core)
 Derived, per point:
   core            queue + prefill: the engine core alone
   output path     engine TTFT - core: ZMQ from the engine core and the output processor in the API process, which
                   shares that process's event loop with everything else the API layer does
-  api layer       client TTFT - engine TTFT: HTTP, chat template, tokenizing, the first SSE chunk, loopback network
+  api layer       client TTFT - engine TTFT: HTTP, the first SSE chunk, loopback network (Dynamo: also its frontend's
+                  chat template and tokenizing)
   tokenize        dynamo_frontend_tokenize_seconds: the Dynamo frontend's tokenizing per request (vLLM has no metric:
                   its tokenizing is inside the api layer)
 Per output token (B-3a):
