@@ -4,50 +4,95 @@
 #  Runs on the laptop; everything it does on the far side goes through
 #  oif-amd.sh, so there is no ad-hoc ssh to get out of step with the repo.
 #
-#    OIF_AMD_HOST=<ssh-alias> ./stage.sh sync      copy bench/ and oif-amd.sh
-#    OIF_AMD_HOST=<ssh-alias> ./stage.sh pin       refresh the image, record versions
-#    OIF_AMD_HOST=<ssh-alias> ./stage.sh smoke     quick profile, one stack, small model
-#    OIF_AMD_HOST=<ssh-alias> ./stage.sh all       the three above, in order
+#    OIF_AMD_HOST=<alias> ./stage.sh sync      copy bench/ and versions.env
+#    OIF_AMD_HOST=<alias> ./stage.sh pin       refresh the image, record versions
+#    OIF_AMD_HOST=<alias> ./stage.sh smoke     quick profile, one stack, small model
+#    OIF_AMD_HOST=<alias> ./stage.sh run ...   any oif-amd.sh subcommand
+#    OIF_AMD_HOST=<alias> ./stage.sh all       sync, pin, smoke
 #
-#  The host is an ssh alias and never a name or address in the repo
-#  (docs/RULES.md). Open the connection first so one TOTP covers the session:
-#    ssh -fN <ssh-alias>
+#  Hosts are ssh aliases, never names or addresses in the tree (docs/RULES.md).
+#
+#  OIF_AMD_VIA: the alias of a jump host that holds the authenticated session.
+#  The cluster wants a TOTP code per login, so the connection has to be reused,
+#  and ssh connection multiplexing does not work on a Windows client: the master
+#  starts, reports itself running, then resets on the first session or forward
+#  and ssh silently falls back to a fresh connection - which prompts. So the
+#  master lives on the (Linux) jump host and every command is relayed through
+#  it. Commands cross that relay base64-encoded, because they would otherwise
+#  pass through two levels of shell quoting.
 #
 set -eEuo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 H=${OIF_AMD_HOST:?set OIF_AMD_HOST to the ssh alias of the login node}
+VIA=${OIF_AMD_VIA:-}
 ROOT=${OIF_AMD_ROOT:-oifbench}
+STAGE=${OIF_AMD_STAGE:-.oif-stage}      # on the jump host
 
 say() { printf '== %s\n' "$*"; }
-on()  { ssh "$H" "cd $ROOT && $*"; }
+die() { printf 'stage: %s\n' "$*" >&2; exit 1; }
+
+on() {  # run a command in $ROOT on the cluster
+  local enc; enc=$(printf 'cd %s && %s' "$ROOT" "$*" | base64 | tr -d '\n')
+  if [ -n "$VIA" ]; then
+    ssh -o BatchMode=yes "$VIA" "ssh -o BatchMode=yes $H 'echo $enc | base64 -d | bash -s'"
+  else
+    ssh -o BatchMode=yes "$H" "echo $enc | base64 -d | bash -s"
+  fi
+}
+
+cmd_check() {
+  if [ -n "$VIA" ]; then
+    ssh -o BatchMode=yes "$VIA" "ssh -O check $H" >/dev/null 2>&1 ||
+      die "no live session to $H on $VIA. open one there:  ssh $VIA  then  ssh -fN $H  (enter the TOTP code)"
+  fi
+  on "hostname" >/dev/null || die "cannot reach $H"
+}
 
 cmd_sync() {
-  say "checking the connection is already open (no TOTP prompt)"
-  ssh -o BatchMode=yes "$H" true || {
-    echo "no open session. run:  ssh -fN $H" >&2; exit 1; }
+  cmd_check
   say "copying the suite to $H:$ROOT"
-  ssh "$H" "mkdir -p $ROOT/bench"
-  # --delete keeps the far side identical to the repo, so a stale copy of a
-  # script cannot be what actually ran.
-  rsync -a --delete --exclude '__pycache__' "$REPO/bench/" "$H:$ROOT/bench/"
-  rsync -a "$REPO/versions.env" "$H:$ROOT/bench/versions.env"
-  ssh "$H" "chmod +x $ROOT/bench/*.sh $ROOT/bench/amd-fae/*.sh"
+  # --delete keeps the far side identical to the repo: a stale script that
+  # still runs is worse than a missing one, because the results look fine.
+  if [ -n "$VIA" ]; then
+    ssh -o BatchMode=yes "$VIA" "rm -rf $STAGE/bench && mkdir -p $STAGE/bench"
+    # tar over ssh, not rsync: a Windows client has no rsync. Both remote hops
+    # are Linux and do, so only the first leg needs this.
+    tar cz -C "$REPO" --exclude __pycache__ bench versions.env |
+      ssh -o BatchMode=yes "$VIA" "tar xz -C $STAGE"
+    ssh -o BatchMode=yes "$VIA" "ssh -o BatchMode=yes $H 'mkdir -p $ROOT/bench' &&
+      rsync -a --delete -e 'ssh -o BatchMode=yes' $STAGE/bench/ $H:$ROOT/bench/ &&
+      rsync -a -e 'ssh -o BatchMode=yes' $STAGE/versions.env $H:$ROOT/bench/versions.env"
+  else
+    ssh -o BatchMode=yes "$H" "mkdir -p $ROOT/bench"
+    rsync -a --delete --exclude '__pycache__' "$REPO/bench/" "$H:$ROOT/bench/"
+    rsync -a "$REPO/versions.env" "$H:$ROOT/bench/versions.env"
+  fi
+  on "chmod +x bench/*.sh bench/amd-fae/*.sh"
   say "synced"
 }
 
-cmd_pin()   { on "./bench/amd-fae/oif-amd.sh refresh" ; on "./bench/amd-fae/oif-amd.sh versions"; }
+cmd_pin() {
+  cmd_check
+  # versions.env next to the results is the cluster's own: the repo's file
+  # pins gfx1100 images, which are wrong for Instinct.
+  on "./bench/amd-fae/oif-amd.sh refresh"
+  on "./bench/amd-fae/oif-amd.sh versions"
+}
+
 cmd_smoke() {
-  # The merged oif-bench.sh has never run: main's NVIDIA/trace/lock work and
-  # the rootless rework met for the first time in a rebase. One small model,
-  # one stack, the quick profile - enough to prove the script before a long run.
+  cmd_check
+  # The merged oif-bench.sh has never run: main's NVIDIA, --trace and node-lock
+  # work met the rootless rework for the first time in a rebase. One stack and
+  # the smallest model prove the script before anything long is queued.
   on "./bench/amd-fae/oif-amd.sh bench quick vllm Qwen/Qwen3-0.6B"
-  say "follow it:  ssh $H 'cd $ROOT && ./bench/amd-fae/oif-amd.sh logs'"
 }
 
 case ${1:-help} in
+  check) cmd_check; say "session to $H is live" ;;
   sync)  cmd_sync ;;
   pin)   cmd_pin ;;
   smoke) cmd_smoke ;;
+  run)   shift; cmd_check; on "./bench/amd-fae/oif-amd.sh $*" ;;
   all)   cmd_sync; cmd_pin; cmd_smoke ;;
-  *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

@@ -28,6 +28,10 @@ MINUTES=${MINUTES:-180}
 GPU_PCI=${GPU_PCI:-0000:03:00.0}     # first MI350P; oif bench drives ONE GPU
 # No tag is defaulted here: RULES.md requires every image pinned in
 # versions.env. The cluster copy of versions.env supplies BENCH_VLLM_IMAGE.
+# The cluster's own versions.env is the pin of record (the repo's file points
+# at gfx1100 builds, wrong for Instinct). Read it here, or every subcommand but
+# setup has to be told the image again on the command line.
+if [ -f "$ROOT/versions.env" ]; then set -a; . "$ROOT/versions.env"; set +a; fi
 VLLM_IMAGE=${VLLM_IMAGE:-${BENCH_VLLM_IMAGE:-}}
 APPTAINER_MOD=${APPTAINER_MOD:-apptainer/1.2.5}
 # AIPerf needs python >=3.11,<3.14 and the server image is 3.14, so the load
