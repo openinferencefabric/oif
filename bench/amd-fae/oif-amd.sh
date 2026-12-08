@@ -163,20 +163,29 @@ cmd_versions() {
   [ -n "$VLLM_IMAGE" ] || die "set BENCH_VLLM_IMAGE"
   local sif="$ROOT/images/$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif"
   [ -f "$sif" ] || die "no SIF for $VLLM_IMAGE - run refresh"
-  say "$VLLM_IMAGE"
-  # a login node without squashfuse cannot mount a SIF; ask Slurm for a slot
-  local runner=(apptainer exec --cleanenv "$sif")
-  if ! apptainer exec --cleanenv "$sif" true 2>/dev/null; then
-    say "(login node cannot mount the SIF; running on a compute node)"
-    runner=(srun -p "$PART" -N1 -t 10 apptainer exec --cleanenv "$sif")
-  fi
-  "${runner[@]}" python3 -c 'import importlib
-for m in ("vllm","torch","transformers","triton","aiter"):
+  mkdir -p "$ROOT/logs"
+  local probe="$ROOT/.versions-probe.py"
+  cat > "$probe" <<'PROBE'
+import importlib
+for m in ("vllm", "torch", "transformers", "triton", "aiter"):
     try:
         mod = importlib.import_module(m)
         print("%-14s %s" % (m, getattr(mod, "__version__", "?")))
     except Exception as e:
-        print("%-14s -- %s" % (m, type(e).__name__))' 2>&1 | grep -vE '^(Fetching|Hint|INFO)' | sed 's/^/   /' || true
+        print("%-14s -- %s" % (m, type(e).__name__))
+PROBE
+  say "$VLLM_IMAGE"
+  if apptainer exec --cleanenv --bind "$ROOT:$ROOT" "$sif" python3 "$probe" 2>/dev/null; then
+    return 0
+  fi
+  # The login node has no squashfuse and cannot mount a SIF, so the probe needs
+  # a compute node. It must be sbatch and never srun: an interactive allocation
+  # holds the terminal, and when it ends it takes the relayed ssh session with
+  # it - which costs a TOTP code to rebuild.
+  say "(login node cannot mount the SIF; queued on a compute node)"
+  local j
+  j=$(sbatch --parsable -p "$PART" -N1 -t 10 --job-name=versions         -o "$ROOT/logs/versions-%j.txt"         --wrap "source /etc/profile.d/modules.sh; module load $APPTAINER_MOD; apptainer exec --cleanenv --bind $ROOT:$ROOT $sif python3 $probe")     || die "sbatch failed"
+  say "job $j   result $ROOT/logs/versions-$j.txt"
 }
 
 # ---------------------------------------------------------------- fetch
