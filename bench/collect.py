@@ -8,9 +8,14 @@ import csv, glob, json, statistics, sys
 
 if sys.argv[1] == "--line":
     d = json.loads(sys.stdin.read())
-    print("rc=%s  %s tok/s  TTFT p50 %s ms  TPOT p50 %s ms  errors %s  OSL %s  GPU %s%% %s W" % (
+    # cache% is on the live line on purpose. A TTFT that is really a cache
+    # lookup looks identical to a fast prefill in every other column, and the
+    # B-1b/B-2 chat points were published at ~98% hits without anyone seeing it.
+    hit = d.get("prefix_hit_pct")
+    print("rc=%s  %s tok/s  TTFT p50 %s ms  TPOT p50 %s ms  errors %s  OSL %s  GPU %s%% %s W  cache %s" % (
         d.get("rc"), d.get("out_tok_s"), d.get("ttft_p50_ms"), d.get("itl_p50_ms"), d.get("errors"),
-        d.get("osl_avg"), d.get("gpu_busy_avg"), d.get("power_avg_w")))
+        d.get("osl_avg"), d.get("gpu_busy_avg"), d.get("power_avg_w"),
+        "n/a" if hit is None else ("%s%%" % hit)))
     sys.exit(0)
 
 dirp, rep, model, stack, wl, isl, osl, conc, rc, t0 = sys.argv[1:11]
@@ -44,6 +49,32 @@ row["osl_avg"] = round(m("output_sequence_length") or 0, 1) or None
 row["isl_avg"] = round(m("input_sequence_length") or 0, 1) or None
 row["prefill_tok_s"] = round(row["isl_avg"] * row["req_s"], 1) if row["isl_avg"] and row["req_s"] else None  # prompt processing rate
 row["export"] = bool(d)
+
+# How much of the prompt the engine served from its prefix cache.
+#
+# Without this the cache state of a point is invisible, and a TTFT that is
+# really a cache lookup is indistinguishable from a fast prefill. The B-1b/B-2
+# chat points were ~98% hits and nothing in the results said so. Recording it
+# per point means the number carries its own caveat, whatever the profile did.
+#
+# vLLM counters, over the profiling phase. Dynamo timing runs scrape only its
+# frontend, so there is no share to read there.
+sm = (glob.glob(f"{dirp}/**/server_metrics_export.csv", recursive=True) or [None])[0]
+row["prefix_hit_pct"] = None
+try:  # one section per metric type, each with its own header; counters carry their delta in "total"
+    cnt, head = {}, None
+    for r in csv.reader(l for l in open(sm) if not l.startswith("#")) if sm else []:
+        if not r:
+            continue
+        if r[0] == "Endpoint":
+            head = r
+        elif head and "total" in head and r[head.index("Type")] == "counter":
+            cnt[r[head.index("Metric")]] = float(r[head.index("total")] or 0)
+    if "vllm:prefix_cache_queries" in cnt:  # cache off: vLLM counts no queries, so 0%
+        q = cnt["vllm:prefix_cache_queries"]
+        row["prefix_hit_pct"] = round(100 * cnt.get("vllm:prefix_cache_hits", 0) / q, 1) if q else 0.0
+except Exception as e:  # the cache share must never cost the point its line
+    row["metrics_error"] = str(e)[:120]
 
 try:  # GPU telemetry: keep the samples while the GPU is working (the window AIPerf measured)
     rows = [r for r in csv.DictReader(open(f"{dirp}/gpu.csv"))]

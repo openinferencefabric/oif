@@ -38,21 +38,60 @@ HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); ROOT=$(dirname "$HERE")
 
 say() { echo "== $*"; }
 die() { echo "oif bench: $*" >&2; exit 1; }
+warn() { echo "   ! $*" >&2; }
 usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 
 cmd=run; case ${1:-} in run) shift ;; report) cmd=report; shift ;; gpus) exec python3 "$HERE/gpus.py" ;; help|-h|--help) usage; exit 0 ;; esac
 if [ $cmd = report ]; then [ -d "${1:-}" ] || die "report needs a result directory"; exec python3 "$HERE/report.py" "$1"; fi
 
 GPU_SEL=""; MODELS=""; TRACE=0; DEFAULT_MODELS="Qwen/Qwen3-0.6B Qwen/Qwen3-8B"; STACKS="vllm dynamo-vllm sglang dynamo-sglang"; PROFILE=full; REPEATS=""
-OUT=/var/tmp/oif-bench/$(date +%Y%m%d-%H%M)
+RUNTIME=${BENCH_RUNTIME:-auto}   # auto | podman | docker | apptainer
+# /var/tmp is NODE-LOCAL. Under a batch scheduler the results are written on
+# the compute node and vanish with the allocation, so the destination has to be
+# overridable to somewhere shared.
+OUT=${BENCH_OUT:-/var/tmp/oif-bench/$(date +%Y%m%d-%H%M)}
+
+# A private /tmp for the container.
+#
+# AITER writes its tuned-GEMM tables to /tmp/aiter_configs, and Apptainer binds
+# the HOST /tmp straight through. On a shared cluster node that directory
+# already exists owned by whoever ran first, so the engine dies at start with
+#   PermissionError: /tmp/aiter_configs/bf16_tuned_gemm.csv.lock
+# A per-run /tmp also stops two users on one node from corrupting each other.
+BENCH_TMP=${BENCH_TMP:-$OUT/tmp}
 HF_HOME_HOST=${HF_HOME_HOST:-/var/tmp/oif-bench/hf}
 PORT=8000; CTX=8192; MAXT=${BENCH_MAX_START_TEMP_C:-60}
+
+# Where AIPerf runs.
+#
+# It used to be installed inside the server image, which couples the load
+# generator to whatever Python the engine happens to ship. rocm/vllm:latest is
+# Python 3.14 and AIPerf 0.13 requires >=3.11,<3.14, so that coupling simply
+# stops working. AIPerf only speaks HTTP to the server, so it belongs outside:
+# set BENCH_AIPERF_PYTHON to a suitable interpreter and it runs on the host.
+AIPERF_PY=${BENCH_AIPERF_PYTHON:-}
 VLLM_ARGS="--max-model-len $CTX --gpu-memory-utilization 0.90 --max-num-seqs 256 --seed 0"
 # SGLang on gfx1100: no aiter (Instinct-only), Triton attention (S-5 settles the exact flags).
 SGLANG_ARGS="--context-length $CTX --mem-fraction-static 0.85 --max-running-requests 256 --random-seed 0 --attention-backend triton --sampling-backend pytorch"
 
+# A warm prefix cache turns a prefill measurement into a cache measurement.
+# AIPerf recycles its prompt set, so after the first pass almost every prompt
+# is a hit: the published B-1b/B-2 chat points were ~98% hits at c>=8, which
+# means their TTFT contains almost no prefill at all.
+#
+# Two different remedies, and they are not interchangeable:
+#   BENCH_PREFIX_CACHE=off  removes the cache entirely. Right for measuring
+#     raw prefill, wrong everywhere else, because it is no longer the engine
+#     a user would run.
+#   unique prompts (below)  keep the engine at its default and stop the
+#     ACCIDENTAL hits. This is the general fix, and the agentic workload needs
+#     it: that one is meant to run at ~90% hits, so disabling the cache would
+#     destroy the very thing it measures.
+if [ "${BENCH_PREFIX_CACHE:-on}" = off ]; then VLLM_ARGS+=" --no-enable-prefix-caching"; SGLANG_ARGS+=" --disable-radix-cache"; fi
+
 while [ $# -gt 0 ]; do case $1 in
   --profile) PROFILE=$2; shift 2 ;; --models) MODELS=$2; shift 2 ;; --stacks) STACKS=$2; shift 2 ;;
+  --runtime) RUNTIME=$2; shift 2 ;;
   --repeats) REPEATS=$2; shift 2 ;; --out) OUT=$2; shift 2 ;; --gpu) GPU_SEL=$2; shift 2 ;; --trace) TRACE=1; shift ;;
   *) die "unknown option $1 (oif bench help)" ;; esac; done
 [ -f "$HERE/profiles/$PROFILE.env" ] || die "no profile $PROFILE in bench/profiles"
@@ -65,7 +104,11 @@ LOCK=${BENCH_LOCK:-/run/lock/oif-bench.lock}
 exec 8<>"$LOCK" || die "cannot open the lock file $LOCK"
 flock -n 8 || die "another oif bench is running on this node (PID $(tr -dc 0-9 < "$LOCK")): one GPU under load at a time (ADR-009); wait for it to end or stop it"
 echo $$ > "$LOCK"
-[ "$(id -u)" = 0 ] || die "run with sudo"
+# Root is a DOCKER requirement, not a benchmark one. Apptainer is rootless by
+# design and podman can be, so demanding sudo up front locked the suite out of
+# every HPC cluster, where no-root is policy rather than preference.
+# The check moved into rt_detect, which asks only for what the chosen runtime
+# actually needs.
 
 image_of() { case $VENDOR:$1 in  # VENDOR is set once the GPU is chosen
   AMD:vllm|AMD:vllm-api4|AMD:vllm-rs) echo "${BENCH_VLLM_IMAGE:-}" ;; AMD:dynamo-vllm) echo "${DYNAMO_ROCM_IMAGE:-}" ;;
@@ -75,9 +118,63 @@ image_of() { case $VENDOR:$1 in  # VENDOR is set once the GPU is chosen
   *) die "unknown stack $1" ;; esac; }
 
 # ---------------------------------------------------------------- preflight
-CT=$(command -v docker || command -v podman) || die "no docker or podman: sudo apt-get install -y podman"
+rt_detect() {
+  case $RUNTIME in
+    docker)    CT=$(command -v docker)    || die "docker not found" ;;
+    podman)    CT=$(command -v podman)    || die "podman not found" ;;
+    apptainer) CT=$(command -v apptainer) || CT=$(command -v singularity)                  || die "apptainer not found (on a module system: module load apptainer)" ;;
+    auto)      CT=$(command -v docker || command -v podman || command -v apptainer || command -v singularity)                  || die "no container runtime: install podman, or load the apptainer module" ;;
+    *) die "--runtime must be auto, docker, podman or apptainer" ;;
+  esac
+  case $(basename "$CT") in
+    apptainer|singularity) CT_KIND=apptainer ;;
+    docker)                CT_KIND=docker ;;
+    podman)                CT_KIND=podman ;;
+  esac
+  # Only Docker needs us to be root; its daemon socket is root-owned.
+  if [ "$CT_KIND" = docker ] && [ "$(id -u)" != 0 ]; then die "the docker runtime needs sudo"; fi
+}
+rt_detect
 ct() { "$CT" "$@" 8>&-; }   # the container runtime, without the lock
-say "oif bench, profile $PROFILE ($REPEATS repeat(s)), stacks: $STACKS, runtime $CT"
+
+# Apptainer runs images as .sif files. versions.env pins docker references, so
+# each is mapped to a SIF beside the results and pulled once if missing - the
+# pull needs no root either.
+BENCH_SIF_DIR=${BENCH_SIF_DIR:-$HOME/oifbench/images}
+sif_of() {
+  local ref=$1 name
+  name=$(printf '%s' "$ref" | tr '/:' '__').sif
+  printf '%s/%s' "$BENCH_SIF_DIR" "$name"
+}
+ensure_sif() {
+  local ref=$1 sif; sif=$(sif_of "$ref")
+  [ -f "$sif" ] && { printf '%s' "$sif"; return 0; }
+  mkdir -p "$BENCH_SIF_DIR"
+  say "pulling $ref -> $sif (once)" >&2
+  APPTAINER_CACHEDIR=${APPTAINER_CACHEDIR:-$HOME/.apptainer/cache}   APPTAINER_TMPDIR=${APPTAINER_TMPDIR:-$HOME/.apptainer/tmp}     ct pull "$sif" "docker://$ref" >&2 || die "could not pull $ref"
+  printf '%s' "$sif"
+}
+
+# Run a one-off command in an image, whichever runtime is in use. Engine
+# servers go through start_server; this is for the short-lived helpers: the
+# version probe, the AIPerf install and AIPerf itself.
+rt_oneshot() {  # image  bind("host:ctr" or "")  cmd...
+  img=$1; bind=$2; shift 2
+  if [ "$CT_KIND" = apptainer ]; then
+    sif=$(ensure_sif "$img") || return 1
+    bflags=()
+    [ -n "$bind" ] && bflags=(--bind "$bind")
+    # --rocm, or `import torch` fails and the version probe records null.
+    mkdir -p "$BENCH_TMP"
+    ct exec --cleanenv --rocm --bind "$BENCH_TMP:/tmp" "${bflags[@]}" --bind "$HF_HOME_HOST:/hf" --env HF_HOME=/hf "$sif" "$@"
+  else
+    vflags=()
+    [ -n "$bind" ] && vflags=(-v "$bind")
+    ct run --rm --network host "${vflags[@]}" "${HF_FLAGS[@]}" --entrypoint "$1" "$img" "${@:2}"
+  fi
+}
+
+say "oif bench, profile $PROFILE ($REPEATS repeat(s)), stacks: $STACKS, runtime $CT ($CT_KIND)"
 # ---------------------------------------------------------------- GPU: list this node's GPUs, ask which one
 export BENCH_MIN_VRAM_GIB
 mapfile -t GPUS < <(python3 "$HERE/gpus.py" --json)
@@ -109,17 +206,40 @@ use=""; for s in $STACKS; do
   if [ -n "$(image_of "$s")" ]; then use="$use $s"; else echo "   skip $s: no $VENDOR image pinned in versions.env"; fi
 done
 STACKS=${use# }; [ -n "$STACKS" ] || die "no stack to run"
-command -v fuser >/dev/null || die "fuser missing (apt-get install -y psmisc)"
-if fuser "$DEVNODE" >/dev/null 2>&1; then
-  die "something already uses this GPU ($DEVNODE, pids$(fuser "$DEVNODE" 2>/dev/null)): stop it first (e.g. systemctl stop kubelet)"
+# Is anything else on this GPU?
+#
+# fuser comes from psmisc and is a hard dependency no longer: on a managed
+# cluster we cannot apt-get install it, and dying for the want of a check is
+# worse than doing the check another way. rocm-smi already knows which pids
+# hold the device, so it is the fallback; if neither is available the run
+# proceeds and says that it could not look.
+gpu_busy() {
+  if command -v fuser >/dev/null; then
+    fuser "$DEVNODE" >/dev/null 2>&1; return $?
+  elif command -v rocm-smi >/dev/null; then
+    rocm-smi --showpids 2>/dev/null | grep -qE "^[0-9]+[[:space:]]"; return $?
+  fi
+  return 1
+}
+if ! command -v fuser >/dev/null && ! command -v rocm-smi >/dev/null; then
+  warn "neither fuser nor rocm-smi: cannot tell whether another process holds $DEVNODE"
+elif gpu_busy; then
+  die "something already uses this GPU ($DEVNODE): stop it first (e.g. systemctl stop kubelet)"
 fi
-mkdir -p "$OUT"/{raw,logs} "$HF_HOME_HOST"
+mkdir -p "$OUT"/{raw,logs,tmp} "$HF_HOME_HOST" "$BENCH_TMP"
 free_gb=$(df -BG --output=avail "$(dirname "$OUT")" | tail -1 | tr -dc 0-9)
 [ "$free_gb" -ge 60 ] || die "need 60 GB free next to $OUT, have ${free_gb} GB"
 
 say "pull images"
 for s in $STACKS; do
-  ct pull -q "$(image_of "$s")" >/dev/null || die "pull $(image_of "$s") failed (network, or a private registry needing $CT login)"
+  # Apptainer has no image store to pull into: an image IS a .sif file, so
+  # ensure_sif both fetches and caches it. Calling `apptainer pull -q` here
+  # fails on the flags alone and never reaches the registry.
+  if [ "$CT_KIND" = apptainer ]; then
+    ensure_sif "$(image_of "$s")" >/dev/null || die "could not obtain $(image_of "$s")"
+  else
+    ct pull -q "$(image_of "$s")" >/dev/null || die "pull $(image_of "$s") failed (network, or a private registry needing $CT login)"
+  fi
   echo "   $s"
 done
 if [ "$VENDOR" = NVIDIA ]; then  # the GPU by its CDI name (nvidia-ctk cdi generate), nothing else of the host's GPUs
@@ -132,11 +252,36 @@ fi
 HF_FLAGS=(-v "$HF_HOME_HOST:/hf" -e HF_HOME=/hf)
 [ -n "${HF_TOKEN:-}" ] && HF_FLAGS+=(-e HF_TOKEN)
 
+# Apptainer: --rocm wires /dev/kfd, /dev/dri and the ROCm libraries in, and the
+# host network is already shared, so none of the docker flags above apply.
+# --cleanenv is not optional here.
+#
+# Apptainer passes the host environment into the container, and this cluster
+# needs `module load python/...` for the load generator - which exports
+# PYTHONHOME. The image's Python 3.14 then boots against the host's 3.12
+# prefix and dies with "No module named encodings" before running anything.
+# Everything the container legitimately needs is passed with --env instead.
+APP_FLAGS=(--cleanenv --rocm --bind "$BENCH_TMP:/tmp" --bind "$HF_HOME_HOST:/hf" --env HF_HOME=/hf)
+[ -n "${HF_TOKEN:-}" ] && APP_FLAGS+=(--env "HF_TOKEN=$HF_TOKEN")
+
+# AITER is AMD's kernel library and it is CDNA/Instinct only. The suite
+# hard-set SGLANG_USE_AITER=0 because the W7900 is gfx1100 (RDNA), where AITER
+# does not work; on gfx94x/gfx95x leaving it off throws away most of the point
+# of an Instinct part. Decided from the GPU in front of us, so the W7900 keeps
+# exactly the behaviour it had and MI350P gets AITER with no second code path.
+GFX=$(rocminfo 2>/dev/null | grep -m1 -oE 'gfx[0-9a-z]+')
+case $GFX in
+  gfx94*|gfx95*) AITER_DEFAULT=1 ;;
+  *)             AITER_DEFAULT=0 ;;
+esac
+AITER=${BENCH_AITER:-$AITER_DEFAULT}
+say "GPU arch ${GFX:-unknown}: AITER=$AITER"
+
 say "versions inside each image"
 : > "$OUT/images.jsonl"
 for s in $STACKS; do
   img=$(image_of "$s")
-  inside=$(ct run --rm --entrypoint python3 "$img" -c '
+  inside=$(rt_oneshot "$img" "" python3 -c '
 import importlib.metadata as m, json, torch
 d = {"torch": torch.__version__, "hip": torch.version.hip, "cuda": torch.version.cuda}
 for p in ("vllm", "sglang", "sgl-kernel", "sglang-kernel", "ai-dynamo", "ai-dynamo-runtime", "triton", "transformers"):
@@ -179,50 +324,104 @@ PY
 
 say "models into $HF_HOME_HOST"
 first=$(image_of "${STACKS%% *}")
+
 for m in $MODELS; do
-  ct run --rm "${HF_FLAGS[@]}" --entrypoint bash "$first" -c \
+  rt_oneshot "$first" "" bash -c \
     "if command -v hf >/dev/null; then hf download $m >/dev/null; else huggingface-cli download $m >/dev/null; fi" \
     || die "download $m failed"
   echo "   $m"
 done
 
 say "AIPerf $AIPERF_VERSION (venv in $OUT)"
-ct run --rm -v "$OUT:/out" --entrypoint bash "$first" -c \
-  "python3 -m venv /out/aiperf-venv && /out/aiperf-venv/bin/pip install -q aiperf==$AIPERF_VERSION" \
-  > "$OUT/logs/aiperf-install.log" 2>&1 || die "aiperf install failed: $OUT/logs/aiperf-install.log"
+if [ -n "$AIPERF_PY" ]; then
+  "$AIPERF_PY" -m venv "$OUT/aiperf-venv" >"$OUT/logs/aiperf-install.log" 2>&1 &&
+  "$OUT/aiperf-venv/bin/pip" install -q "aiperf==$AIPERF_VERSION" >>"$OUT/logs/aiperf-install.log" 2>&1 ||
+    die "aiperf install failed: $OUT/logs/aiperf-install.log"
+else
+  rt_oneshot "$first" "$OUT:/out" bash -c     "python3 -m venv /out/aiperf-venv && /out/aiperf-venv/bin/pip install -q aiperf==$AIPERF_VERSION"     > "$OUT/logs/aiperf-install.log" 2>&1 || die "aiperf install failed: $OUT/logs/aiperf-install.log"
+fi
 if [ "$TRACE" = 1 ]; then
   say "py-spy $PYSPY_VERSION (venv in $OUT, for --trace)"
-  ct run --rm -v "$OUT:/out" --entrypoint bash "$first" -c \
-    "python3 -m venv /out/tools-venv && /out/tools-venv/bin/pip install -q py-spy==$PYSPY_VERSION" \
-    > "$OUT/logs/py-spy-install.log" 2>&1 || die "py-spy install failed: $OUT/logs/py-spy-install.log"
+  rt_oneshot "$first" "$OUT:/out" bash -c     "python3 -m venv /out/tools-venv && /out/tools-venv/bin/pip install -q py-spy==$PYSPY_VERSION"     > "$OUT/logs/py-spy-install.log" 2>&1 || die "py-spy install failed: $OUT/logs/py-spy-install.log"
 fi
 
 # ---------------------------------------------------------------- server control
-stop_server() { ct rm -f oifb-srv >/dev/null 2>&1; for _ in $(seq 30); do fuser "$DEVNODE" >/dev/null 2>&1 || return 0; sleep 2; done; }
+SRV_LOG="$OUT/logs/server-current.log"; SRV_PID="$OUT/logs/server.pid"
+srv_logs() { if [ "$CT_KIND" = apptainer ]; then cat "$SRV_LOG" 2>/dev/null; else ct logs oifb-srv 2>&1; fi; }
+stop_server() {
+  if [ "$CT_KIND" = apptainer ]; then
+    # No daemon and no container name to remove: the server is a child
+    # process, so it is stopped by pid. The whole process group goes, because
+    # apptainer execs the engine underneath itself.
+    if [ -s "$SRV_PID" ]; then
+      pid=$(cat "$SRV_PID")
+      # SIGINT first, and give it time.
+      #
+      # SIGKILL on a vLLM worker while the SIF is still mmapped produces
+      #   Bus error (core dumped)
+      # after an otherwise clean run. It cost nothing there - every point was
+      # already recorded - but in a long run it reads like a crash and would
+      # hide a real one. vLLM exits cleanly on SIGINT, so that is tried first,
+      # then SIGTERM, and SIGKILL only as a last resort.
+      kill -INT  "-$pid" 2>/dev/null || kill -INT  "$pid" 2>/dev/null
+      for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+        for _ in $(seq 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      fi
+      kill -KILL "-$pid" 2>/dev/null || true
+      rm -f "$SRV_PID"
+    fi
+  else
+    ct rm -f oifb-srv >/dev/null 2>&1
+  fi
+  for _ in $(seq 30); do gpu_busy || return 0; sleep 2; done
+}
 start_server() {  # stack model
   local s=$1 m=$2 img; img=$(image_of "$1")
   local dyn=(-e DYN_DISCOVERY_BACKEND=file -e DYN_FILE_KV=/tmp/dynamo_kv -e DYN_REQUEST_PLANE=tcp -e DYN_SYSTEM_PORT=8081
              -e DYN_SYSTEM_HOST=127.0.0.1 -e DYN_TCP_RPC_HOST=127.0.0.1 -e DYN_TCP_RESPONSE_STREAM_HOST=127.0.0.1)
   stop_server
+  cmd=""
   case $s in
-    vllm)          ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" --entrypoint bash "$img" -c \
-                     "exec vllm serve $m --host 127.0.0.1 --port $PORT $VLLM_ARGS" ;;
-    vllm-api4)     ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" --entrypoint bash "$img" -c \
-                     "exec vllm serve $m --host 127.0.0.1 --port $PORT --api-server-count 4 $VLLM_ARGS" ;;
-    vllm-rs)       ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" -e VLLM_USE_RUST_FRONTEND=1 --entrypoint bash "$img" -c \
-                     "exec vllm serve $m --host 127.0.0.1 --port $PORT $VLLM_ARGS" ;;
-    dynamo-vllm)   ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" "${dyn[@]}" --entrypoint bash "$img" -c \
-                     "python3 -m dynamo.frontend --http-host 127.0.0.1 --http-port $PORT & exec python3 -m dynamo.vllm --model $m $VLLM_ARGS" ;;
-    sglang)        ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" -e SGLANG_USE_AITER=0 --entrypoint bash "$img" -c \
-                     "exec python3 -m sglang.launch_server --model-path $m --host 127.0.0.1 --port $PORT $SGLANG_ARGS" ;;
-    dynamo-sglang) ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" "${dyn[@]}" -e SGLANG_USE_AITER=0 --entrypoint bash "$img" -c \
-                     "python3 -m dynamo.frontend --http-host 127.0.0.1 --http-port $PORT & exec python3 -m dynamo.sglang --model-path $m $SGLANG_ARGS" ;;
-  esac >/dev/null
+    vllm)          cmd="exec vllm serve $m --host 127.0.0.1 --port $PORT $VLLM_ARGS" ;;
+    vllm-api4)     cmd="exec vllm serve $m --host 127.0.0.1 --port $PORT --api-server-count 4 $VLLM_ARGS" ;;
+    vllm-rs)       cmd="exec vllm serve $m --host 127.0.0.1 --port $PORT $VLLM_ARGS" ;;
+    dynamo-vllm)   cmd="python3 -m dynamo.frontend --http-host 127.0.0.1 --http-port $PORT & exec python3 -m dynamo.vllm --model $m $VLLM_ARGS" ;;
+    sglang)        cmd="exec python3 -m sglang.launch_server --model-path $m --host 127.0.0.1 --port $PORT $SGLANG_ARGS" ;;
+    dynamo-sglang) cmd="python3 -m dynamo.frontend --http-host 127.0.0.1 --http-port $PORT & exec python3 -m dynamo.sglang --model-path $m $SGLANG_ARGS" ;;
+  esac
+  # AITER is Instinct-only (gfx94x/gfx95x); on RDNA it must stay off, which is
+  # what SGLANG_USE_AITER=0 did unconditionally before.
+  aiter=(-e "VLLM_ROCM_USE_AITER=$AITER" -e "SGLANG_USE_AITER=$AITER")
+  [ "$s" = vllm-rs ] && aiter+=(-e VLLM_USE_RUST_FRONTEND=1)
+  if [ "$CT_KIND" = apptainer ]; then
+    sif=$(ensure_sif "$img") || return 1
+    aflags=("${APP_FLAGS[@]}" --env "VLLM_ROCM_USE_AITER=$AITER" --env "SGLANG_USE_AITER=$AITER")
+    [ "$s" = vllm-rs ] && aflags+=(--env VLLM_USE_RUST_FRONTEND=1)
+    case $s in dynamo-*) aflags+=(--env DYN_DISCOVERY_BACKEND=file --env DYN_FILE_KV=/tmp/dynamo_kv
+                                  --env DYN_REQUEST_PLANE=tcp --env DYN_SYSTEM_PORT=8081) ;; esac
+    mkdir -p "$(dirname "$SRV_LOG")"
+    setsid "$CT" exec "${aflags[@]}" "$sif" bash -c "$cmd" > "$SRV_LOG" 2>&1 8>&- &
+    echo $! > "$SRV_PID"
+    # disown, or bash prints its own job-status line for the server when it
+    # exits ("Bus error", "Terminated") in the middle of the result lines.
+    disown 2>/dev/null || true
+  else
+    case $s in
+      dynamo-*) ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" "${dyn[@]}" "${aiter[@]}" --entrypoint bash "$img" -c "$cmd" ;;
+      *)        ct run -d --name oifb-srv "${GPU_FLAGS[@]}" "${HF_FLAGS[@]}" "${aiter[@]}" --entrypoint bash "$img" -c "$cmd" ;;
+    esac >/dev/null
+  fi
 }
 wait_ready() {  # model -> seconds until the first chat is answered; fails after 20 min or when the server exits
   local m=$1 t0; t0=$(date +%s)
   while [ $(( $(date +%s) - t0 )) -lt 1200 ]; do
-    [ -n "$(ct ps -q -f name=oifb-srv)" ] || return 1
+    if [ "$CT_KIND" = apptainer ]; then
+      { [ -s "$SRV_PID" ] && kill -0 "$(cat "$SRV_PID")" 2>/dev/null; } || return 1
+    else
+      [ -n "$(ct ps -q -f name=oifb-srv)" ] || return 1
+    fi
     if curl -sf "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | grep -q "\"$m\"" \
        && curl -sf "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
             -d "{\"model\":\"$m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}" >/dev/null 2>&1; then
@@ -284,7 +483,7 @@ for rep in $(seq "$REPEATS"); do
       t_case=$(date +%s)
       start_server "$stack" "$model"
       if ! ready=$(wait_ready "$model"); then
-        ct logs oifb-srv > "$log" 2>&1; echo "   not ready; last lines of $log:"; tail -15 "$log" | sed 's/^/     /'
+        srv_logs > "$log" 2>&1; echo "   not ready; last lines of $log:"; tail -15 "$log" | sed 's/^/     /'
         echo "{\"type\":\"startup\",\"rep\":$rep,\"model\":\"$model\",\"stack\":\"$stack\",\"ready_s\":null}" >> "$OUT/results.jsonl"
         stop_server; continue
       fi
@@ -299,12 +498,34 @@ for rep in $(seq "$REPEATS"); do
           others=$(gpu_others)
           python3 "$HERE/gpu_sampler.py" "$([ "$VENDOR" = NVIDIA ] && echo "nvidia:$UUID" || echo "$gpu")" "$OUT/$dir/gpu.csv" & sp=$!
           [ "$TRACE" = 1 ] && trace_start "$dir"
-          ct run --rm --network host -v "$OUT:/out" --entrypoint /out/aiperf-venv/bin/aiperf "$first" profile \
-            --model "$model" --url "http://127.0.0.1:$PORT" --endpoint-type chat --streaming \
+          # Enough distinct prompts that the point never reuses one.
+          #
+          # AIPerf defaults to 100 and recycles them, which is the whole defect.
+          #
+          # The budget is c*DUR*10. One request per second per stream looked like a
+          # safe ceiling and is not: a 128-token answer at 200 tok/s finishes in
+          # 0.6 s, so short:128:128 at c=64 sends 6,000-12,000 requests in a 60 s
+          # point against a c*DUR budget of 3,840 - still recycling, on precisely
+          # the fastest points where TTFT matters most.
+          #
+          # Bounded by memory, because the prompts are generated up front: at 128K
+          # tokens a prompt is about half a megabyte, so an unbounded count would be
+          # tens of gigabytes of text before the first request is sent.
+          entries=$(( c * DUR * 10 ))
+          [ "$entries" -lt 1000 ] && entries=1000
+          max_entries=$(( 2000000000 / (isl * 4 + 1) ))
+          [ "$max_entries" -lt 200 ] && max_entries=200
+          [ "$entries" -gt "$max_entries" ] && entries=$max_entries
+          # collect.py records prefix_hit_pct per point, so if this budget is ever
+          # still too small the evidence is in the results rather than in nobody.
+          # host AIPerf writes host paths; the in-image one writes /out paths
+          if [ -n "$AIPERF_PY" ]; then aprun=("$OUT/aiperf-venv/bin/aiperf") ; art="$OUT/$dir"
+          else aprun=(rt_oneshot "$first" "$OUT:/out" /out/aiperf-venv/bin/aiperf) ; art="/out/$dir"; fi
+          "${aprun[@]}" profile             --model "$model" --url "http://127.0.0.1:$PORT" --endpoint-type chat --streaming \
             --concurrency "$c" --benchmark-duration "$DUR" --benchmark-grace-period 60 \
-            --warmup-request-count $(( c > 4 ? c : 4 )) \
+            --num-dataset-entries "$entries" --warmup-request-count $(( c > 4 ? c : 4 )) \
             --isl "$isl" --isl-stddev 0 --osl "$osl" --osl-stddev 0 --extra-inputs ignore_eos:true \
-            --random-seed 42 --artifact-dir "/out/$dir" > "$OUT/$dir/console.txt" 2>&1
+            --random-seed 42 --artifact-dir "$art" > "$OUT/$dir/console.txt" 2>&1
           rc=$?
           kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
           [ "$TRACE" = 1 ] && trace_stop "$dir"
@@ -314,7 +535,7 @@ for rep in $(seq "$REPEATS"); do
           [ -z "$others" ] || die "another program used this GPU during the point ($others): the point counts as failed and the run stops; results so far in $OUT (oif bench report $OUT)"
         done
       done
-      ct logs oifb-srv > "$log" 2>&1
+      srv_logs > "$log" 2>&1
       stop_server
       run_s=$(( $(date +%s) - t_case ))
       echo "{\"type\":\"runtime\",\"rep\":$rep,\"model\":\"$model\",\"stack\":\"$stack\",\"run_s\":$run_s}" >> "$OUT/results.jsonl"
