@@ -53,13 +53,26 @@ def quality_html(table_fn, esc):
         body = []
         for q in quality:
             sc = q.get("scores") or {}
-            shown = ", ".join(f"{k} {v}" for k, v in sc.items()) if sc else "—"
+            # the headline metric first, so a reader comparing precisions is
+            # not left picking one out of four near-identical names
+            head = q.get("headline")
+            keys = ([head] if head in sc else []) + [k for k in sc if k != head]
+            shown = ", ".join(f"{k} {sc[k]}" for k in keys) if sc else "—"
+            # a B-8 suite can score successfully and still not be comparable -
+            # AA-LCR self-judged, for one. That caveat travels with the number
+            # or it is lost the moment the number reaches a table.
+            note = str(q.get("error") or q.get("note") or "")
+            if q.get("judge_mode") == "self" and not q.get("error"):
+                note = note or "self-judged; not comparable with published numbers"
             body.append([esc(q.get("model", "")), esc(q.get("stack", "")), esc(q.get("task", "")),
-                         shown, q.get("n_samples") or "—", esc(str(q.get("error") or ""))[:120]])
+                         shown, q.get("n_samples") or "—", esc(note)[:160]])
         out.append("<h2>Quality scores</h2><div class=\"card\">" +
                    table_fn(["model", "stack", "benchmark", "score", "samples", "note"], body) +
-                   "<p class=\"muted\">Scored by lm-eval-harness through the same endpoint and engine "
-                   "version as the performance runs. A benchmark with a note produced no score; it is not a zero.</p></div>")
+                   "<p class=\"muted\">Scored through the same endpoint and engine version as the "
+                   "performance runs: lm-eval-harness for the tasks it ships, bench/suites/ for "
+                   "IFBench, SciCode and AA-LCR. A benchmark with a note either produced no score - "
+                   "which is not a zero - or produced one that does not compare with published "
+                   "numbers; the note says which.</p></div>")
     return "\n".join(out)
 
 

@@ -106,3 +106,67 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
 - B-2 result (2026-11-22, A6000): the same TTFT gap on CUDA (chat c=32: vLLM 90 vs Dynamo 36 ms), same output-path
   cost as on the W7900 (37 vs 39 ms at chat c=16). The owner's ROCm-only hypothesis is not supported; the message is for
   vLLM (default single API process), not AMD. GDM opens the NVIDIA GPU on this node: stop it for benchmarks.
+- B-8 (2026-12-09): the AMD FAE clusters have no docker, no podman, and **no `/etc/subuid` entries**, so rootless
+  podman cannot work even if installed. That single fact, not anything in this repo, is what blocks Terminal-Bench
+  2.1, DeepSWE v1.1, NL2Repo and Agents' Last Exam (one Docker image per task, Harbor harness). AutomationBench
+  drives live SaaS APIs and is unreachable from an allocation besides. Unblocking them is an administrator request
+  to AMD for subuid/subgid ranges. What the nodes do have is `bwrap` 0.6.3 and unprivileged user namespaces
+  (`max_user_namespaces` 1543365), which is enough for a real sandbox: `--unshare-all` drops the network namespace
+  outright. Two bwrap details cost a cycle each: the scratch mount point cannot be created inside a read-only bind
+  (`--dir /work` fails; put it under the private tmpfs), and the sandboxed process sees the script at its *inside*
+  path, so handing it the host path reads as "the model's code failed".
+- B-8 (2026-12-09): the sandbox selftest earned its keep immediately. Its first version tested for the *absence* of
+  a success marker ("REACHED" not in stdout), so when bwrap failed to start, four of seven checks reported pass
+  having executed nothing. Every predicate now asserts something the sandboxed process actually printed. Same class
+  of defect as collect.py reporting one benchmark's score under another's name: the result looks right.
+- B-8 (2026-12-09): scoring methods are ported, never reimplemented. SciCode's test split holds back
+  `ground_truth_code` but the **dev split carries it**, which gives a harness check no model is needed for:
+  upstream's own solutions score 48/50 through this harness. The two failures are upstream gold-vs-reference
+  mismatches (78.3 shape (10001,2) vs stored (2,2) on all three tests; 70.8 one assertion of four); running either
+  step without its predecessors fails with NameError instead, which is what proves the cumulative assembly works.
+  48/50 is the gold baseline - lower means a harness regression, higher means the data moved. 96 of the test cases
+  import `cmp_tuple_or_list`/`are_dicts_close` from `scicode.compare.cmp`, vendored verbatim and registered in
+  `sys.modules` (the sandbox runs with `-I`, so cwd is not importable).
+- B-8 (2026-12-09): `ifbench` is **not on PyPI** despite its README saying `pip install ifbench` (checked: 404);
+  install from git at a pinned commit. It ships 83 verifiers - 25 classic IFEval plus 58 OOD - so IFEval and
+  IFBench can both appear in one report, each labelled as itself. AA-LCR v1.1 is LLM-judged (published numbers use
+  GPT-5.6 Luna medium); with no network for an external judge the model grades itself, and that result is labelled
+  not comparable rather than published as an AA-LCR score.
+- B-5 (2026-12-09, campaign 10753, MI350P NVFP4): NVFP4 serves once AITER's JIT has a writable package dir - full
+  perf sweep, 6/6 points, 0 errors, prefix_hit 0%. The quality half found two defects. lm-eval needs the **`[api]`
+  extra** (tenacity is not a base dependency): all three scored tasks died at the first request after a full server
+  start-up. And `text_of` returned the model's chain of thought: the vision probe reported a broken vision tower
+  having been told "the user wants to identify the dominant ", and the chat probe *passed* on text equally not an
+  answer. Reasoning traces are now stripped (`reasoning_content`, `<think>` spans, unterminated spans → no answer),
+  and the probe budgets went from 8-48 tokens to 1024, because a reasoning model spends 8 tokens thinking.
+- B-8 (2026-12-09, campaign 10758): **a reasoning model needs the engine to split thinking from answer, or every
+  text-scored benchmark measures the thinking.** Nemotron 3.5 emits its chain of thought as plain `content` - no
+  `<think>` tags, no `reasoning_content` - so nothing downstream can strip it. GSM8K scored **0.162 strict** for a
+  120B model, and the chat and vision probes matched on "the user wants to identify the dominant ...". That is a
+  serving artefact, not an NVFP4 quality result, and it would have been published as one. vLLM's own recipe for this
+  checkpoint (recipes.vllm.ai) gives the missing args: `--reasoning-parser nemotron_v3` and, for the `tools` probe's
+  400, `--enable-auto-tool-choice --tool-call-parser qwen3_coder`. Parser names are per model and per backend
+  (vLLM `nemotron_v3` is `nemotron-v3` in TensorRT-LLM, `nemotron_3` in SGLang): check the recipe, never assume.
+  Recorded in bench/profiles/quality-suite.env. Rule to carry: an implausibly low score on a standard benchmark is
+  a harness or serving bug until proven otherwise - 0.16 on GSM8K is not a quantisation story.
+- B-8 (2026-12-09): two precedence traps in `oif bench`, both found by a wasted allocation. A profile is sourced
+  *after* the environment, so a plain `BENCH_QUALITY_LIMIT=0` in the profile silently overrode the operator's
+  `BENCH_QUALITY_LIMIT=20`; the quality profiles now use `${VAR:-...}` so the environment wins. And
+  `QTASKS=${BENCH_QUALITY_TASKS:-gsm8k}` treated a deliberately empty task list as "unset", so a suites-only profile
+  spent its allocation on an unasked-for 1319-sample GSM8K - `-` not `:-` when empty is a meaningful value.
+- Cluster habits (2026-12-09): the MI350P partition is 5 nodes and genuinely contended - 10777 queued behind seven
+  jobs with an estimated start an hour out, after three runs that started immediately. Long-lived ssh through the
+  jump host is reset after roughly 20-30 minutes idle, so a multi-hour `sleep`-poll over the relay always dies;
+  poll in short bounded windows instead. A Windows checkout can hand the cluster CRLF scripts and a shebang then
+  fails as `/usr/bin/env: 'bash\r': No such file or directory`, naming neither file nor cause - stage.sh now strips
+  CR on arrival.
+- B-8 (2026-12-09, campaign 10749): **a run that produced nothing exited 0.** All three vLLM start-ups died on the
+  AITER JIT defect, results.jsonl held three `"ready_s": null` rows and no points, report.py printed "report: 0
+  points" - and the script returned 0, so Slurm recorded "performance finished rc=0" and COMPLETED. Twenty-two
+  minutes of allocation filed as a success. Exit status is what a scheduler, a CI step and the next script read, and
+  a well-formed results file with nothing in it is not a result. `collect.py --verdict DIR` now judges both halves
+  (points, scores or probes = success; otherwise exit 1 naming the failed start-ups). Checked against the real run
+  directories: it flips 10749/perf and 10753/quality (whose three tasks all died on tenacity and which had also
+  been reporting success) and leaves 10753/perf and 10758/quality alone. Third instance today of one defect class -
+  a missing dataset scored as zero, a selftest passing because nothing ran, a failed run exiting 0 - all of them
+  invisible downstream because the output was well formed.

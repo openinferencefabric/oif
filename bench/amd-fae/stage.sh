@@ -72,6 +72,11 @@ cmd_sync() {
     rsync -a --delete --exclude '__pycache__' "$REPO/bench/" "$H:$ROOT/bench/"
     rsync -a "$REPO/versions.env" "$H:$ROOT/bench/versions.env"
   fi
+  # A Windows checkout can hand a script CRLF line endings, and a shebang then
+  # resolves to `bash\r`: "/usr/bin/env: 'bash\r': No such file or directory",
+  # which names neither the file nor the cause. Strip them on arrival rather
+  # than depend on every editor and git setting on the client agreeing.
+  on "sed -i 's/\\r\$//' bench/*.sh bench/amd-fae/*.sh bench/*.py bench/suites/*.py bench/amd-fae/*.py"
   on "chmod +x bench/*.sh bench/amd-fae/*.sh"
   # a key the repo ADDS is absent from the cluster's own versions.env, and
   # under set -u that is a crash mid-run, not a default

@@ -36,6 +36,24 @@ VLLM_EXTRA=${VLLM_EXTRA:-}
 # at gfx1100 builds, wrong for Instinct). Read it here, or every subcommand but
 # setup has to be told the image again on the command line.
 if [ -f "$ROOT/versions.env" ]; then set -a; . "$ROOT/versions.env"; set +a; fi
+
+# Apptainer cannot parse a docker reference carrying BOTH a tag and a digest
+# ("Docker references with both a tag and digest are currently not supported"),
+# and the repo's own pins are written that way. Campaign 10757 died one second
+# into its allocation on exactly this, twice, with a FATAL from deep inside the
+# pull. Checked here instead, before anything is submitted, because the cost of
+# finding out later is a node and the wait for it.
+check_image_ref() {  # name value
+  case "$2" in
+    *:*@sha256:*) die "$1 has both a tag and a digest:
+    $2
+  apptainer cannot pull that. Pin it by digest alone (repo@sha256:...).
+  The cluster's own pin lives in $ROOT/versions.env and is not the repo's;
+  if it looks like the repo's, it has been overwritten - restore it with
+    ./oif-amd.sh refresh rocm/vllm:latest
+  inspect: grep BENCH_VLLM_IMAGE $ROOT/versions.env" ;;
+  esac
+}
 VLLM_IMAGE=${VLLM_IMAGE:-${BENCH_VLLM_IMAGE:-}}
 APPTAINER_MOD=${APPTAINER_MOD:-apptainer/1.2.5}
 # AIPerf needs python >=3.11,<3.14 and the server image is 3.14, so the load
@@ -56,6 +74,7 @@ cmd_setup() {
   # gfx1100 (W7900) builds, which are wrong for Instinct, so the cluster keeps
   # its own.
   [ -n "$VLLM_IMAGE" ] || die "set BENCH_VLLM_IMAGE (pinned, by digest) in $ROOT/versions.env or the environment"
+  check_image_ref BENCH_VLLM_IMAGE "$VLLM_IMAGE"
   if [ ! -f "$ROOT/versions.env" ]; then
     cat > "$ROOT/versions.env" <<VER
 BENCH_VLLM_IMAGE=$VLLM_IMAGE
@@ -211,6 +230,7 @@ cmd_fetch() {
 
 # ---------------------------------------------------------------- bench
 cmd_bench() {
+  check_image_ref BENCH_VLLM_IMAGE "$VLLM_IMAGE"
   local profile=${1:-quick} stacks=${2:-vllm} models=${3:-Qwen/Qwen3-0.6B}
   [ -d "$ROOT/bench" ] || die "no suite at $ROOT/bench - run setup and copy bench/ in"
   mkdir -p "$ROOT/runs"
@@ -257,6 +277,7 @@ JOB
 #   ./oif-amd.sh campaign <hf-repo> [bench-profile] [quality-profile]
 #
 cmd_campaign() {
+  check_image_ref BENCH_VLLM_IMAGE "$VLLM_IMAGE"
   local repo=${1:?usage: oif-amd.sh campaign <hf-repo> [bench-profile] [quality-profile]}
   local bprof=${2:-full} qprof=${3:-quality}
   [ -d "$ROOT/bench" ] || die "no suite at $ROOT/bench - run setup and sync bench/ in"

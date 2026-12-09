@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import struct
 import sys
 import time
@@ -40,8 +41,40 @@ def post(url: str, body: dict[str, Any], stream: bool = False) -> Any:
     return json.loads(r.read())
 
 
+_OPEN = r"(?:think|thinking|reasoning|thought)"
+_SPAN = re.compile(rf"<{_OPEN}>.*?</{_OPEN}>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED = re.compile(rf"<{_OPEN}>", re.IGNORECASE)
+
+
 def text_of(resp: dict[str, Any]) -> str:
-    return (resp.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    """The model's answer, with any reasoning trace removed.
+
+    Campaign 10753 is why this is not just `message.content`. Nemotron 3.5 is
+    a reasoning model, and every probe matched against its chain of thought:
+    the vision probe was told "the user wants to identify the dominant " and
+    reported a broken vision tower, and the chat probe *passed* on text that
+    was equally not an answer. A probe that reads the thinking trace is not
+    measuring the model, and it fails in the direction that looks like a
+    hardware or quantisation defect - the most expensive wrong answer here.
+
+    Three shapes, in order:
+      - `reasoning_content`, which vLLM populates when it was started with a
+        reasoning parser; `content` is then already the answer.
+      - a closed `<think>...</think>` span inside `content`; strip it.
+      - an unclosed opening tag: the generation ran out of budget mid-thought
+        and there is no answer to score. Returns "" so the probe fails with
+        an empty answer rather than matching on the thought.
+    """
+    msg = (resp.get("choices") or [{}])[0].get("message") or {}
+    content = msg.get("content") or ""
+    if msg.get("reasoning_content") or msg.get("reasoning"):
+        return content.strip()
+    stripped = _SPAN.sub("", content)
+    if stripped != content:
+        return stripped.strip()
+    if _UNCLOSED.search(content):
+        return ""
+    return content.strip()
 
 
 def png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -70,10 +103,13 @@ def png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 
 
 def probe_chat(url: str, model: str) -> tuple[str, str]:
+    # 8 tokens was enough until the first reasoning model, which spends all of
+    # them thinking and emits no answer at all. The budget has to clear the
+    # reasoning span or every probe fails for a reason that is not the probe's.
     r = post(url, {"model": model, "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
-                   "max_tokens": 8, "temperature": 0})
+                   "max_tokens": 1024, "temperature": 0})
     t = text_of(r).strip()
-    return ("pass", t[:40]) if t else ("fail", "empty completion")
+    return ("pass", t[:40]) if t else ("fail", "no answer (reasoning only, or empty completion)")
 
 
 def probe_stream(url: str, model: str) -> tuple[str, str]:
@@ -107,7 +143,7 @@ def probe_determinism(url: str, model: str) -> tuple[str, str]:
     nothing to do with the model.
     """
     body = {"model": model, "messages": [{"role": "user", "content": "Name three primary colours."}],
-            "max_tokens": 48, "temperature": 0, "seed": 42}
+            "max_tokens": 1024, "temperature": 0, "seed": 42}
     a, b = text_of(post(url, body)), text_of(post(url, body))
     return ("pass", "identical") if a == b else ("fail", "differs between identical requests")
 
@@ -120,7 +156,7 @@ def probe_vision(url: str, model: str) -> tuple[str, str]:
     has no business carrying vision numbers in a report.
     """
     b64 = base64.b64encode(png(64, 64, (220, 20, 20))).decode()
-    body = {"model": model, "max_tokens": 16, "temperature": 0, "messages": [{"role": "user", "content": [
+    body = {"model": model, "max_tokens": 1024, "temperature": 0, "messages": [{"role": "user", "content": [
         {"type": "text", "text": "What is the dominant colour of this image? Reply with one word."},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}]}]}
     try:
@@ -148,7 +184,7 @@ def probe_long_context(url: str, model: str, ctx: int) -> tuple[str, str]:
     n = max(1, int(ctx * 0.6) // 90)
     prompt = filler * (n // 2) + needle + "\n" + filler * (n // 2)
     try:
-        r = post(url, {"model": model, "max_tokens": 24, "temperature": 0, "messages": [
+        r = post(url, {"model": model, "max_tokens": 1024, "temperature": 0, "messages": [
             {"role": "user", "content": prompt + "\nWhat is the courier's badge number?"}]})
     except urllib.error.HTTPError as e:
         return "fail", f"HTTP {e.code} at about {n * 90} tokens: {e.read()[:90].decode(errors='replace')}"
@@ -166,7 +202,7 @@ def probe_tools(url: str, model: str) -> tuple[str, str]:
     tools = [{"type": "function", "function": {
         "name": "get_weather", "description": "Current weather for a city",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
-    body = {"model": model, "max_tokens": 128, "temperature": 0, "tools": tools,
+    body = {"model": model, "max_tokens": 1024, "temperature": 0, "tools": tools,
             "messages": [{"role": "user", "content": "What is the weather in Dublin? Use the tool."}]}
     try:
         r = post(url, body)

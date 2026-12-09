@@ -5,8 +5,47 @@ collect.py DIR REP MODEL STACK WORKLOAD ISL OSL CONC RC START_TEMP_C [GPU_OTHERS
                                                            GPU_OTHERS: pid=name of other processes on the GPU
 collect.py --line                                          reads a result line on stdin, prints a one-line summary
 collect.py --quality DIR MODEL STACK TASK RC               reads lm-eval's results JSON under DIR -> one JSON line
-collect.py --qline                                         reads a quality line on stdin, prints a one-line summary"""
+collect.py --qline                                         reads a quality line on stdin, prints a one-line summary
+collect.py --verdict DIR                                   did the run produce anything? exit 1 if it did not"""
 import csv, glob, json, statistics, sys
+
+if sys.argv[1] == "--verdict":
+    # A run that produced nothing must not exit 0. Campaign 10749 lost all
+    # three of its server start-ups to the AITER JIT defect, wrote three
+    # `"ready_s": null` rows and no points at all, printed "report: 0 points" -
+    # and returned 0, so the batch job recorded "performance finished rc=0"
+    # and COMPLETED. Twenty-two minutes of an allocation, reported as success.
+    # Exit status is what a scheduler, a CI step and the next script read; a
+    # well-formed results file with nothing in it is not a result.
+    rows = []
+    try:
+        with open(sys.argv[2] + "/results.jsonl", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except OSError as e:
+        print("oif bench: no results file to judge: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    points = [r for r in rows if r.get("type") == "point"]
+    scored = [r for r in rows if r.get("type") == "quality" and r.get("scores")]
+    probes = [r for r in rows if r.get("type") == "functionality"]
+    failed = [r for r in rows if r.get("type") == "startup" and r.get("ready_s") is None]
+    if points or scored or probes:
+        if failed:
+            print("   note: %d server start-up(s) failed; see %s/logs/server-*.log"
+                  % (len(failed), sys.argv[2]))
+        sys.exit(0)
+    print("oif bench: the run produced no points and no scores.", file=sys.stderr)
+    if failed:
+        print("  %d server start-up(s) failed - that is the cause, not the symptom."
+              % len(failed), file=sys.stderr)
+    print("  inspect: grep -nE 'Error|Traceback' %s/logs/server-*.log | tail"
+          % sys.argv[2], file=sys.stderr)
+    sys.exit(1)
 
 if sys.argv[1] == "--qline":
     d = json.loads(sys.stdin.read())

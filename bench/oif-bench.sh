@@ -524,14 +524,48 @@ trace_stop() {  # dir
 # published ones, and that depends on using the same prompts and parsing.
 if [ "$cmd" = quality ]; then
   PROBES=${BENCH_QUALITY_PROBES:-"chat stream determinism vision tools long_context"}
-  QTASKS=${BENCH_QUALITY_TASKS:-gsm8k}
+  # `-` not `:-`: a profile that sets BENCH_QUALITY_TASKS="" means "no lm-eval
+  # tasks, suites only". With `:-` the empty string fell through to the default
+  # and campaign 10758 spent most of its allocation on an unasked-for 1319-
+  # sample GSM8K, leaving the suites no time to run.
+  QTASKS=${BENCH_QUALITY_TASKS-gsm8k}
   QLIMIT=${BENCH_QUALITY_LIMIT:-200}
   QCONC=${BENCH_QUALITY_CONCURRENCY:-16}
   QSHOT=${BENCH_QUALITY_FEWSHOT:-5}
+  # suites are the B-8 half: benchmarks lm-eval does not ship. QDATA must be on
+  # shared storage, not under the allocation - the datasets are fetched from the
+  # login node and the compute node has no network to fetch them itself.
+  QSUITES=${BENCH_QUALITY_SUITES:-}
+  QDATA=${BENCH_QUALITY_DATA:-$HOME/oifbench/benchdata}
   [ -n "$AIPERF_PY" ] || die "quality needs a host interpreter: set BENCH_AIPERF_PYTHON (lm-eval needs python >=3.10)"
+
+  # ---- suites (B-8): their own venv, built only when a suite is asked for.
+  # --system-site-packages because the cluster's python module already carries
+  # numpy, scipy and sympy, which SciCode's problems import 110 times between
+  # them; only h5py (the reference outputs) and matplotlib (one problem's
+  # mpl_toolkits import) have to be added.
+  SUITE_PY=$AIPERF_PY
+  if [ -n "$QSUITES" ]; then
+    say "suites [$QSUITES] (venv in $OUT, data in $QDATA)"
+    [ -d "$QDATA" ] || die "no dataset directory $QDATA.
+  fetch it on the login node first, where there is a network:
+    python3 bench/fetch_data.py $QDATA"
+    "$AIPERF_PY" -m venv --system-site-packages "$OUT/suite-venv" > "$OUT/logs/suite-install.log" 2>&1 &&
+      "$OUT/suite-venv/bin/pip" install -q "h5py==$H5PY_VERSION" \
+        "matplotlib==$MATPLOTLIB_VERSION" \
+        "ifbench @ git+$IFBENCH_GIT@$IFBENCH_REF" \
+        >> "$OUT/logs/suite-install.log" 2>&1 ||
+      die "suite dependency install failed: $OUT/logs/suite-install.log"
+    SUITE_PY=$OUT/suite-venv/bin/python3
+  fi
+
   say "lm-eval $LM_EVAL_VERSION (venv in $OUT)"
   "$AIPERF_PY" -m venv "$OUT/lmeval-venv" > "$OUT/logs/lm-eval-install.log" 2>&1 &&
-    "$OUT/lmeval-venv/bin/pip" install -q "lm-eval==$LM_EVAL_VERSION" >> "$OUT/logs/lm-eval-install.log" 2>&1 ||
+    # [api], not plain lm-eval: the local-chat-completions model needs tenacity
+    # and it is not a base dependency. Campaign 10753 installed the base package,
+    # waited out a full server start-up, and then lost all three scored tasks to
+    # a ModuleNotFoundError at the first request.
+    "$OUT/lmeval-venv/bin/pip" install -q "lm-eval[api]==$LM_EVAL_VERSION" >> "$OUT/logs/lm-eval-install.log" 2>&1 ||
     die "lm-eval install failed: $OUT/logs/lm-eval-install.log"
 
   say "plan: probes [$PROBES]; tasks [$QTASKS] limit ${QLIMIT:-all}; results in $OUT"
@@ -566,13 +600,32 @@ if [ "$cmd" = quality ]; then
         printf '   %-26s %s
 ' "$task" "$(tail -1 "$OUT/results.jsonl" | python3 "$HERE/collect.py" --qline)"
       done
+
+      # The benchmarks lm-eval does not ship (B-8), through the same endpoint
+      # and the same results.jsonl. SciCode executes the model's own code and
+      # so proves the sandbox before it generates anything; a suite that
+      # cannot run records why and the others still run.
+      for suite in $QSUITES; do
+        say "suite $suite"
+        sdir="$OUT/raw/suite/$tag/$stack/$suite"; mkdir -p "$sdir"
+        "$SUITE_PY" "$HERE/suite.py" "http://127.0.0.1:$PORT/v1" "$model" "$sdir" "$suite" \
+          --data-dir "$QDATA" --limit "$QLIMIT" --stack "$stack" \
+          --python "${BENCH_SANDBOX_PYTHON:-$SUITE_PY}" \
+          ${BENCH_JUDGE_URL:+--judge-url "$BENCH_JUDGE_URL"} \
+          ${BENCH_JUDGE_MODEL:+--judge-model "$BENCH_JUDGE_MODEL"} \
+          2>&1 | tee "$sdir/console.txt" || true
+        [ -f "$sdir/results.jsonl" ] && cat "$sdir/results.jsonl" >> "$OUT/results.jsonl"
+      done
       stop_server
     done
   done
   say "report"
   python3 "$HERE/report.py" "$OUT" || true
   echo "   $OUT/report.html"
-  exit 0
+  # same rule as the run path: probes and scores both absent means the server
+  # never came up, and that is a failure however tidy the results file looks
+  python3 "$HERE/collect.py" --verdict "$OUT"
+  exit $?
 fi
 
 # ---------------------------------------------------------------- run
@@ -654,3 +707,6 @@ trap - EXIT
 say "report"
 python3 "$HERE/report.py" "$OUT" && echo "   $OUT/report.html"
 if [ "$TRACE" = 1 ]; then python3 "$HERE/attrib.py" "$OUT"; fi
+
+# A run that produced nothing must not exit 0 (collect.py --verdict says why).
+python3 "$HERE/collect.py" --verdict "$OUT"

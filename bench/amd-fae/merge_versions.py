@@ -27,6 +27,14 @@ KEY = re.compile(r"\s*([A-Z_][A-Z0-9_]*)=")
 # belong to the cluster alone; tool versions are what we want to share.
 SKIP = re.compile(r"(_IMAGE|_IMAGE_REPO|_SHA256|_REPO|_GIT|_REF|_BRANCH|_PRS|_ARCH)$")
 
+# ... except these. The rule above is about *container images*, which are
+# hardware-specific. A benchmark's dataset or source pin is not: it is the
+# same everywhere, and it is the thing that makes a score comparable with a
+# published one. These end in _GIT/_REF/_REPO only by naming, and without
+# them `set -u` kills the job the moment oif-bench.sh reads one - the exact
+# failure that cost campaign 10748 its quality half.
+KEEP = re.compile(r"^(IFBENCH_|SCICODE_|AALCR_)")
+
 
 def keys(path: str) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -47,7 +55,10 @@ def main() -> int:
         return 2
     cluster, repo = sys.argv[1], sys.argv[2]
     have, want = keys(cluster), keys(repo)
-    missing = [k for k in want if k not in have and not SKIP.search(k)]
+    missing = [
+        k for k in want
+        if k not in have and (KEEP.match(k) or not SKIP.search(k))
+    ]
     if not missing:
         return 0
     with open(cluster, "a", encoding="utf-8") as f:
