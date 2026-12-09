@@ -272,6 +272,38 @@ HF_FLAGS=(-v "$HF_HOME_HOST:/hf" -e HF_HOME=/hf)
 # prefix and dies with "No module named encodings" before running anything.
 # Everything the container legitimately needs is passed with --env instead.
 APP_FLAGS=(--cleanenv --rocm --bind "$BENCH_TMP:/tmp" --bind "$HF_HOME_HOST:/hf" --env HF_HOME=/hf)
+
+# AITER's JIT needs a writable package directory, and a SIF has none.
+#
+# AITER compiles a missing kernel into $HOME/.aiter/jit/build and then imports
+# it as aiter.jit.<name>, i.e. it expects the built .so to end up INSIDE the
+# installed package. In a container image that path is read-only, so the build
+# succeeds (48 s for one attention kernel) and the import then fails with
+#   ModuleNotFoundError: No module named 'aiter.jit.mha_varlen_fwd_...'
+# which reads like a missing dependency rather than a read-only filesystem.
+#
+# Only models needing a kernel AITER does not ship prebuilt hit this: Qwen3
+# runs fine, the Nemotron VL checkpoints do not. The fix is a writable copy of
+# that directory bound over it, which also caches the build between runs.
+if [ "$CT_KIND" = apptainer ] && [ "$AITER" = 1 ]; then
+  AITER_JIT_HOST=${BENCH_AITER_JIT_DIR:-$HOME/.oif-aiter-jit}
+  first_img=$(image_of "$(awk '{print $1}' <<< "$STACKS")")
+  if [ -n "$first_img" ]; then
+    jit_ctr=$(rt_oneshot "$first_img" "" python3 -c       'import aiter, os; print(os.path.join(os.path.dirname(aiter.__file__), "jit"))' 2>/dev/null | tr -d '' | tail -1)
+    if [ -n "$jit_ctr" ]; then
+      if [ ! -d "$AITER_JIT_HOST" ] || [ -z "$(ls -A "$AITER_JIT_HOST" 2>/dev/null)" ]; then
+        say "seeding a writable AITER jit dir at $AITER_JIT_HOST (once)"
+        mkdir -p "$AITER_JIT_HOST"
+        rt_oneshot "$first_img" "$AITER_JIT_HOST:/aiterjit"           bash -c "cp -a $jit_ctr/. /aiterjit/" >/dev/null 2>&1 ||
+          warn "could not seed the AITER jit dir; JIT kernels will fail to install"
+      fi
+      APP_FLAGS+=(--bind "$AITER_JIT_HOST:$jit_ctr")
+      say "AITER jit dir: $AITER_JIT_HOST -> $jit_ctr"
+    else
+      warn "could not find aiter's jit directory in the image; a JIT kernel will fail to install"
+    fi
+  fi
+fi
 [ -n "${HF_TOKEN:-}" ] && APP_FLAGS+=(--env "HF_TOKEN=$HF_TOKEN")
 
 # AITER is AMD's kernel library and it is CDNA/Instinct only. The suite

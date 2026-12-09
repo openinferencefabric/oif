@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Carry keys the repo added into the cluster's own versions.env.
+
+The cluster keeps its versions.env one level above bench/ - that is the file
+oif-bench.sh reads - because its image pins differ from the repo's: the repo
+pins gfx1100 builds, which are wrong for Instinct. So the cluster file cannot
+simply be overwritten.
+
+But when the repo ADDS a key, a new tool version, the cluster file does not
+have it, and under `set -u` a missing key is not a default: it is a crash in
+the middle of a run that waited hours for a node. This adds only the keys the
+cluster file does not define yet and never touches one it does.
+
+    merge_versions.py <cluster-versions.env> <repo-versions.env>
+"""
+from __future__ import annotations
+
+import re
+import sys
+
+KEY = re.compile(r"\s*([A-Z_][A-Z0-9_]*)=")
+
+
+def keys(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = KEY.match(line)
+                if m:
+                    out[m.group(1)] = line.rstrip("\n")
+    except OSError:
+        pass
+    return out
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        return 2
+    cluster, repo = sys.argv[1], sys.argv[2]
+    have, want = keys(cluster), keys(repo)
+    missing = [k for k in want if k not in have]
+    if not missing:
+        return 0
+    with open(cluster, "a", encoding="utf-8") as f:
+        f.write("\n# added from the repo versions.env by stage.sh sync\n")
+        for k in missing:
+            f.write(want[k] + "\n")
+    print("   versions.env += " + ", ".join(missing))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
