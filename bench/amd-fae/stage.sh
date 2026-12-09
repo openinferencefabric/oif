@@ -31,8 +31,13 @@ STAGE=${OIF_AMD_STAGE:-.oif-stage}      # on the jump host
 say() { printf '== %s\n' "$*"; }
 die() { printf 'stage: %s\n' "$*" >&2; exit 1; }
 
+# OIF_AMD_ENV: VAR=VAL pairs prefixed to the remote command, so settings the
+# far-side script reads from the environment (TP, CTX, PART, MINUTES) can be
+# given here instead of being hard-coded there.
+ENV_PREFIX=${OIF_AMD_ENV:-}
+
 on() {  # run a command in $ROOT on the cluster
-  local enc; enc=$(printf 'cd %s && %s' "$ROOT" "$*" | base64 | tr -d '\n')
+  local enc; enc=$(printf 'cd %s && %s %s' "$ROOT" "$ENV_PREFIX" "$*" | base64 | tr -d '\n')
   if [ -n "$VIA" ]; then
     ssh -o BatchMode=yes "$VIA" "ssh -o BatchMode=yes $H 'echo $enc | base64 -d | bash -s'"
   else

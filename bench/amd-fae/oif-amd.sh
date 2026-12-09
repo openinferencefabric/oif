@@ -10,7 +10,9 @@
 #    ./oif-amd.sh versions                   vllm/torch/transformers inside the image
 #    ./oif-amd.sh fetch <hf-repo>            download weights to the shared cache
 #    ./oif-amd.sh bench [profile] [stacks] [models]
+#    ./oif-amd.sh campaign <hf-repo> [bench-profile] [quality-profile]   all of it, one allocation
 #    ./oif-amd.sh serve <hf-repo> [vllm args...]
+#    ./oif-amd.sh cancel [job-id]            scancel it (default: last serve/bench)
 #    ./oif-amd.sh status                     queue, downloads, disk
 #    ./oif-amd.sh logs [job-id]              tail the newest (or named) job log
 #
@@ -26,6 +28,8 @@ ROOT=${OIF_AMD_ROOT:-$HOME/oifbench}
 PART=${PART:-MI350P_450W}
 MINUTES=${MINUTES:-180}
 GPU_PCI=${GPU_PCI:-0000:03:00.0}     # first MI350P; oif bench drives ONE GPU
+# engine arguments that belong to the checkpoint, not the benchmark
+VLLM_EXTRA=${VLLM_EXTRA:-}
 # No tag is defaulted here: RULES.md requires every image pinned in
 # versions.env. The cluster copy of versions.env supplies BENCH_VLLM_IMAGE.
 # The cluster's own versions.env is the pin of record (the repo's file points
@@ -239,6 +243,73 @@ JOB
   say "follow: $0 logs $j    cancel: scancel $j"
 }
 
+# ---------------------------------------------------------------- campaign
+#
+# Everything about one model in a SINGLE allocation: functionality probes,
+# quality scores, then the performance sweep.
+#
+# The partition is shared and a job waits hours for a node, so the loop
+# "submit one small job, wait, read one error, submit the next" costs a day
+# per question. A campaign asks the whole question at once. It also runs in
+# the right order: probes first, because a score or a throughput figure for a
+# capability that does not work is worse than no figure at all.
+#
+#   ./oif-amd.sh campaign <hf-repo> [bench-profile] [quality-profile]
+#
+cmd_campaign() {
+  local repo=${1:?usage: oif-amd.sh campaign <hf-repo> [bench-profile] [quality-profile]}
+  local bprof=${2:-full} qprof=${3:-quality}
+  [ -d "$ROOT/bench" ] || die "no suite at $ROOT/bench - run setup and sync bench/ in"
+  mkdir -p "$ROOT/runs"
+  local tag; tag=$(printf '%s' "$repo" | tr '/' '_' | cut -c1-28)
+  cat > "$ROOT/.campaign-job.sh" <<JOB
+#!/bin/bash
+set -u
+source /etc/profile.d/modules.sh 2>/dev/null || true
+module load $APPTAINER_MOD 2>/dev/null
+module load $PYTHON_MOD 2>/dev/null
+export BENCH_AIPERF_PYTHON=\$(command -v python3)
+export APPTAINER_CACHEDIR=\$HOME/.apptainer/cache
+export APPTAINER_TMPDIR=\$HOME/.apptainer/tmp
+export BENCH_SIF_DIR=$ROOT/images
+export HF_HOME_HOST=$ROOT/hf
+export BENCH_LOCK=$ROOT/oif-bench.lock
+export BENCH_VLLM_EXTRA_ARGS="\${BENCH_VLLM_EXTRA_ARGS:-$VLLM_EXTRA}"
+set -a; . $ROOT/versions.env; set +a
+BASE=$ROOT/runs/campaign-\$SLURM_JOB_ID
+mkdir -p "\$BASE" "\$HF_HOME_HOST"
+echo "node=\$(hostname)  model=$repo  bench=$bprof  quality=$qprof  out=\$BASE"
+echo "engine extra args: \$BENCH_VLLM_EXTRA_ARGS"
+cd $ROOT/bench
+
+# 1. functionality and quality. First because a throughput number for a
+#    capability that does not work is worse than no number.
+export BENCH_OUT=\$BASE/quality
+mkdir -p "\$BENCH_OUT"
+bash ./oif-bench.sh quality --runtime apptainer --profile $qprof \
+     --stacks vllm --models "$repo" --gpu $GPU_PCI
+qrc=\$?
+echo "=== quality finished rc=\$qrc ==="
+
+# 2. performance, in the same allocation whatever the above said: a failed
+#    probe is recorded next to the numbers, not a reason to waste the node.
+export BENCH_OUT=\$BASE/perf
+mkdir -p "\$BENCH_OUT"
+bash ./oif-bench.sh run --runtime apptainer --profile $bprof \
+     --stacks vllm --models "$repo" --gpu $GPU_PCI
+prc=\$?
+echo "=== performance finished rc=\$prc ==="
+echo "results: \$BASE"
+JOB
+  chmod +x "$ROOT/.campaign-job.sh"
+  local j
+  j=$(sbatch --parsable -p "$PART" -N1 -t "$MINUTES" --job-name="camp-$tag" \
+        -o "$ROOT/runs/campaign-%j.log" "$ROOT/.campaign-job.sh") || die "sbatch failed"
+  echo "$j" > "$ROOT/last-job"
+  say "campaign $j   log $ROOT/runs/campaign-$j.log   results $ROOT/runs/campaign-$j/"
+  say "a shorter job backfills sooner: keep MINUTES no larger than the work needs"
+}
+
 # ---------------------------------------------------------------- serve
 #
 # A standalone serve + smoke test, separate from oif bench on purpose: the
@@ -305,6 +376,14 @@ JOB
   say "serve job $j   log $ROOT/serve/${tag}-$j.log"
 }
 
+# ---------------------------------------------------------------- cancel
+cmd_cancel() {
+  local j=${1:-}
+  [ -n "$j" ] || j=$(cat "$ROOT/last-serve" 2>/dev/null || cat "$ROOT/last-job" 2>/dev/null)
+  [ -n "$j" ] || die "no job id, and no last-job/last-serve to fall back on"
+  scancel "$j" && say "cancelled $j"
+}
+
 # ---------------------------------------------------------------- status
 cmd_status() {
   say "queue"
@@ -341,7 +420,9 @@ case ${1:-help} in
   versions) shift; cmd_versions "$@" ;;
   fetch)  shift; cmd_fetch "$@" ;;
   bench)  shift; cmd_bench "$@" ;;
+  campaign) shift; cmd_campaign "$@" ;;
   serve)  shift; cmd_serve "$@" ;;
+  cancel) shift; cmd_cancel "$@" ;;
   status) shift; cmd_status "$@" ;;
   logs)   shift; cmd_logs "$@" ;;
   *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
