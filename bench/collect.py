@@ -3,8 +3,59 @@
 collect.py DIR REP MODEL STACK WORKLOAD ISL OSL CONC RC START_TEMP_C [GPU_OTHERS]
                                                            reads DIR/**/profile_export_aiperf.json and DIR/gpu.csv;
                                                            GPU_OTHERS: pid=name of other processes on the GPU
-collect.py --line                                          reads a result line on stdin, prints a one-line summary"""
+collect.py --line                                          reads a result line on stdin, prints a one-line summary
+collect.py --quality DIR MODEL STACK TASK RC               reads lm-eval's results JSON under DIR -> one JSON line
+collect.py --qline                                         reads a quality line on stdin, prints a one-line summary"""
 import csv, glob, json, statistics, sys
+
+if sys.argv[1] == "--qline":
+    d = json.loads(sys.stdin.read())
+    sc = d.get("scores") or {}
+    # the headline metric first, then whatever else the task reported, so a
+    # task whose primary metric we do not know still prints something useful
+    parts = ["%s %s" % (k, v) for k, v in sc.items()]
+    print("rc=%s  %s  n=%s  %s" % (
+        d.get("rc"), ", ".join(parts) or "no score parsed", d.get("n_samples"),
+        d.get("error") or ""))
+    sys.exit(0)
+
+if sys.argv[1] == "--quality":
+    dirp, model, stack, task, rc = sys.argv[2:7]
+    row = {"type": "quality", "model": model, "stack": stack, "task": task, "rc": int(rc),
+           "scores": {}, "n_samples": None, "error": None}
+    # lm-eval writes results_<timestamp>.json under a directory named after the
+    # model; the exact path depends on the version, so find it rather than
+    # build it.
+    files = sorted(glob.glob(f"{dirp}/**/results*.json", recursive=True))
+    if not files:
+        con = f"{dirp}/console.txt"
+        try:  # the reason it produced nothing is more useful than "missing"
+            tail = [ln.strip() for ln in open(con, encoding="utf-8", errors="replace") if ln.strip()]
+            row["error"] = (tail[-1] if tail else "no output")[:200]
+        except OSError:
+            row["error"] = "no results file and no console log"
+    else:
+        try:
+            doc = json.load(open(files[-1], encoding="utf-8"))
+            res = doc.get("results", {})
+            # The results file must be this task's. Falling back to "whatever
+            # score is in there" would report one benchmark's number under
+            # another benchmark's name, which is worse than reporting nothing.
+            got = res.get(task)
+            if got is None:
+                row["error"] = "results file holds %s, not %s" % (
+                    ",".join(sorted(res)) or "no task", task)
+                got = {}
+            for k, v in got.items():
+                # keep the scores, drop stderr entries and the alias label
+                if isinstance(v, (int, float)) and not k.endswith("_stderr") and "stderr" not in k:
+                    row["scores"][k] = round(float(v), 4)
+            ns = doc.get("n-samples", {}).get(task, {})
+            row["n_samples"] = ns.get("effective") or ns.get("original")
+        except Exception as e:
+            row["error"] = f"{type(e).__name__}: {e}"[:200]
+    print(json.dumps(row))
+    sys.exit(0)
 
 if sys.argv[1] == "--line":
     d = json.loads(sys.stdin.read())

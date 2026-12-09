@@ -19,6 +19,50 @@ rows = [json.loads(l) for l in open(os.path.join(D, "results.jsonl")) if l.strip
 points = [r for r in rows if r.get("type") == "point"]
 starts = [r for r in rows if r.get("type") == "startup"]
 runtimes = [r for r in rows if r.get("type") == "runtime"]
+quality = [r for r in rows if r.get("type") == "quality"]
+try:  # written per server by bench/quality.py; absent on a performance-only run
+    functionality = [json.loads(l) for l in open(os.path.join(D, "functionality.jsonl")) if l.strip()]
+except OSError:
+    functionality = []
+
+
+def quality_html(table_fn, esc):
+    """Functionality and scores (B-5), or nothing when the run had neither.
+
+    Probes come first deliberately. A score is only worth reading once the
+    capability it depends on is known to work: 80% on a text benchmark says
+    nothing about a vision tower that never loaded.
+    """
+    if not quality and not functionality:
+        return ""
+    out = []
+    if functionality:
+        body, bad = [], 0
+        for f in functionality:
+            st = f.get("status")
+            badge = {"pass": "ok", "fail": "FAIL", "skip": "skip"}.get(st, st)
+            bad += st == "fail"
+            body.append([esc(f.get("model", "")), esc(f.get("probe", "")), badge,
+                         esc(str(f.get("detail", ""))[:120]), f.get("ms")])
+        head = "<p>Every probe passed.</p>" if not bad else (
+            f"<p><b>{bad} probe(s) failed.</b> Performance figures for the affected "
+            "capability are not evidence that it works.</p>")
+        out.append("<h2>Functionality</h2><div class=\"card\">" + head +
+                   table_fn(["model", "probe", "result", "detail", "ms"], body) + "</div>")
+    if quality:
+        body = []
+        for q in quality:
+            sc = q.get("scores") or {}
+            shown = ", ".join(f"{k} {v}" for k, v in sc.items()) if sc else "—"
+            body.append([esc(q.get("model", "")), esc(q.get("stack", "")), esc(q.get("task", "")),
+                         shown, q.get("n_samples") or "—", esc(str(q.get("error") or ""))[:120]])
+        out.append("<h2>Quality scores</h2><div class=\"card\">" +
+                   table_fn(["model", "stack", "benchmark", "score", "samples", "note"], body) +
+                   "<p class=\"muted\">Scored by lm-eval-harness through the same endpoint and engine "
+                   "version as the performance runs. A benchmark with a note produced no score; it is not a zero.</p></div>")
+    return "\n".join(out)
+
+
 STACK_ORDER = ["vllm", "dynamo-vllm", "sglang", "dynamo-sglang"]
 PAIRS = [("vllm", "dynamo-vllm"), ("sglang", "dynamo-sglang")]
 METRICS = ["out_tok_s", "prefill_tok_s", "req_s", "tok_s_per_user", "ttft_p50_ms", "ttft_p99_ms", "itl_p50_ms", "itl_p99_ms",
@@ -174,6 +218,27 @@ over_body = [[o["pair"], o["model"], o["workload"], o["concurrency"], o["tp_engi
 skipped = [s for s in STACK_ORDER if s not in stacks]
 data = {"agg": agg, "models": models, "stacks": stacks, "workloads": workloads, "conc": env.get("concurrency", [])}
 
+quality_section = quality_html(table, html.escape)
+
+# ---------------------------------------------------------------- quality-only run
+#
+# A quality run produces no performance points, and the page below is built
+# around them. Rather than render a report full of em dashes, write the part
+# that has data and stop.
+if not points and (quality or functionality):
+    qp = (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+          f'<title>oif bench quality</title></head><body>'
+          f'<h1>oif bench: functionality and quality</h1>'
+          f'<p>{html.escape(str(env.get("gpu", "")))} · '
+          f'{html.escape(str(env.get("driver") or "amdgpu " + str(env.get("amdgpu"))))}</p>'
+          + quality_html(table, html.escape) + '</body></html>')
+    open(os.path.join(D, "report.html"), "w", encoding="utf-8").write(qp)
+    bad = sum(1 for f in functionality if f.get("status") == "fail")
+    scored = sum(1 for q in quality if q.get("scores"))
+    print(f"report: {len(functionality)} probes ({bad} failed), {scored}/{len(quality)} benchmarks scored")
+    sys.exit(0)
+
+
 page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>oif bench {html.escape(env.get("gpu", "GPU"))}</title>
 <style>
@@ -236,6 +301,8 @@ and at least {PRACTICAL_PCT:g}%.</p>
 <li>Points where a stack completed fewer than {MIN_REQUESTS} requests: <b>{len(few_req)}</b>{(" — " + pts(few_req) + " (their p99 latencies rest on a few requests)") if few_req else ""}</li>
 <li>Points with fewer repeats than the profile's {env.get("repeats")}: <b>{len(short_rep)}</b>{(" — " + pts(short_rep)) if short_rep else ""}</li>
 <li>Run-to-run spread of output throughput: {("median CV " + str(med([a["cv_pct"] for a in agg])) + "%") if env.get("repeats", 1) > 1 else "one repeat only: no spread, so no noise verdict (the full profile runs 3)"}</li></ul>
+
+{quality_section}
 
 <h2>Environment</h2>
 <div class="card">{table(["stack", "image", "digest", "inside"], img_rows)}

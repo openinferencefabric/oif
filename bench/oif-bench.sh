@@ -3,6 +3,9 @@
 #
 #   ./oif bench gpus                   list the GPUs on this node (name, PCI address, memory, usable or why not)
 #   sudo ./oif bench [run] [options]   benchmark on this GPU node (plain containers, no Kubernetes in the request path)
+#   ./oif bench quality [options]      B-5: does the model work, and is it still correct? Functionality probes
+#                                     (text, streaming, determinism, images, tools, long context) and scored
+#                                     benchmarks through the same endpoint, with --profile quality|quality-full
 #        --gpu N|PCI                   which GPU (number or PCI address from oif bench gpus); asked when not given
 #        --profile full|quick          bench/profiles/*.env (default full: 4 workloads x 7 concurrencies x 3 repeats)
 #        --stacks "vllm dynamo-vllm sglang dynamo-sglang"   default: every stack with an image in versions.env
@@ -41,7 +44,7 @@ die() { echo "oif bench: $*" >&2; exit 1; }
 warn() { echo "   ! $*" >&2; }
 usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 
-cmd=run; case ${1:-} in run) shift ;; report) cmd=report; shift ;; gpus) exec python3 "$HERE/gpus.py" ;; help|-h|--help) usage; exit 0 ;; esac
+cmd=run; case ${1:-} in run) shift ;; quality) cmd=quality; shift ;; report) cmd=report; shift ;; gpus) exec python3 "$HERE/gpus.py" ;; help|-h|--help) usage; exit 0 ;; esac
 if [ $cmd = report ]; then [ -d "${1:-}" ] || die "report needs a result directory"; exec python3 "$HERE/report.py" "$1"; fi
 
 GPU_SEL=""; MODELS=""; TRACE=0; DEFAULT_MODELS="Qwen/Qwen3-0.6B Qwen/Qwen3-8B"; STACKS="vllm dynamo-vllm sglang dynamo-sglang"; PROFILE=full; REPEATS=""
@@ -71,8 +74,15 @@ PORT=8000; CTX=8192; MAXT=${BENCH_MAX_START_TEMP_C:-60}
 # set BENCH_AIPERF_PYTHON to a suitable interpreter and it runs on the host.
 AIPERF_PY=${BENCH_AIPERF_PYTHON:-}
 VLLM_ARGS="--max-model-len $CTX --gpu-memory-utilization 0.90 --max-num-seqs 256 --seed 0"
+# Per-checkpoint engine arguments. Some checkpoints need one that is a property
+# of the weights, not of the benchmark: the Nemotron VL models ship their own
+# config and modeling code (auto_map) and will not load without
+# --trust-remote-code. Appended last so it can also override a default above.
+VLLM_ARGS="$VLLM_ARGS ${BENCH_VLLM_EXTRA_ARGS:-}"
+SGLANG_EXTRA=${BENCH_SGLANG_EXTRA_ARGS:-}
 # SGLang on gfx1100: no aiter (Instinct-only), Triton attention (S-5 settles the exact flags).
 SGLANG_ARGS="--context-length $CTX --mem-fraction-static 0.85 --max-running-requests 256 --random-seed 0 --attention-backend triton --sampling-backend pytorch"
+SGLANG_ARGS="$SGLANG_ARGS $SGLANG_EXTRA"
 
 # A warm prefix cache turns a prefill measurement into a cache measurement.
 # AIPerf recycles its prompt set, so after the first pass almost every prompt
@@ -467,6 +477,69 @@ trace_stop() {  # dir
   scrape "$1" after
   kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
   [ ${#tspy[@]} -gt 0 ] && wait "${tspy[@]}" 2>/dev/null; }
+
+# ---------------------------------------------------------------- quality (B-5)
+#
+# Throughput says nothing about whether the model works or is still correct
+# after quantisation. Two layers, because they answer different questions:
+# the probes ask whether a capability is there at all (seconds), the scored
+# tasks ask whether the answers are right (minutes to hours).
+#
+# Scoring is lm-eval-harness through the served endpoint, not a scorer written
+# here: the whole value of a GSM8K or GPQA number is that it compares with
+# published ones, and that depends on using the same prompts and parsing.
+if [ "$cmd" = quality ]; then
+  PROBES=${BENCH_QUALITY_PROBES:-"chat stream determinism vision tools long_context"}
+  QTASKS=${BENCH_QUALITY_TASKS:-gsm8k}
+  QLIMIT=${BENCH_QUALITY_LIMIT:-200}
+  QCONC=${BENCH_QUALITY_CONCURRENCY:-16}
+  QSHOT=${BENCH_QUALITY_FEWSHOT:-5}
+  [ -n "$AIPERF_PY" ] || die "quality needs a host interpreter: set BENCH_AIPERF_PYTHON (lm-eval needs python >=3.10)"
+  say "lm-eval $LM_EVAL_VERSION (venv in $OUT)"
+  "$AIPERF_PY" -m venv "$OUT/lmeval-venv" > "$OUT/logs/lm-eval-install.log" 2>&1 &&
+    "$OUT/lmeval-venv/bin/pip" install -q "lm-eval==$LM_EVAL_VERSION" >> "$OUT/logs/lm-eval-install.log" 2>&1 ||
+    die "lm-eval install failed: $OUT/logs/lm-eval-install.log"
+
+  say "plan: probes [$PROBES]; tasks [$QTASKS] limit ${QLIMIT:-all}; results in $OUT"
+  trap 'stop_server; kill $(jobs -p) 2>/dev/null' EXIT
+  for model in $MODELS; do
+    tag=${model//\//_}
+    for stack in $STACKS; do
+      say "$model  $stack"
+      log="$OUT/logs/server-$tag-$stack.log"
+      start_server "$stack" "$model"
+      if ! ready=$(wait_ready "$model"); then
+        srv_logs > "$log" 2>&1; echo "   not ready; last lines of $log:"; tail -15 "$log" | sed 's/^/     /'
+        echo "{\"type\":\"startup\",\"model\":\"$model\",\"stack\":\"$stack\",\"ready_s\":null}" >> "$OUT/results.jsonl"
+        stop_server; continue
+      fi
+      echo "   ready in ${ready}s"
+
+      say "functionality"
+      # a failed probe does not stop the run: the scores are still worth
+      # having, and the report shows what was broken next to them
+      python3 "$HERE/quality.py" "http://127.0.0.1:$PORT/v1" "$model"         "$OUT/functionality.jsonl" "$CTX" "$(tr ' ' ',' <<< "$PROBES")" || true
+
+      for task in $QTASKS; do
+        say "scoring $task"
+        tdir="$OUT/raw/quality/$tag/$stack/$task"; mkdir -p "$tdir"
+        lim=(); [ "${QLIMIT:-0}" -gt 0 ] && lim=(--limit "$QLIMIT")
+        # tokenized_requests=False: the endpoint takes text, and asking the
+        # harness to tokenise locally would need the tokenizer on this host.
+        "$OUT/lmeval-venv/bin/lm_eval" --model local-chat-completions           --model_args "base_url=http://127.0.0.1:$PORT/v1/chat/completions,model=$model,num_concurrent=$QCONC,max_retries=2,tokenized_requests=False"           --tasks "$task" --num_fewshot "$QSHOT" "${lim[@]}" --apply_chat_template           --output_path "$tdir" > "$tdir/console.txt" 2>&1
+        rc=$?
+        python3 "$HERE/collect.py" --quality "$tdir" "$model" "$stack" "$task" "$rc" >> "$OUT/results.jsonl"
+        printf '   %-26s %s
+' "$task" "$(tail -1 "$OUT/results.jsonl" | python3 "$HERE/collect.py" --qline)"
+      done
+      stop_server
+    done
+  done
+  say "report"
+  python3 "$HERE/report.py" "$OUT" || true
+  echo "   $OUT/report.html"
+  exit 0
+fi
 
 # ---------------------------------------------------------------- run
 total=$(( REPEATS * $(wc -w <<< "$MODELS") * $(wc -w <<< "$STACKS") * $(wc -w <<< "$WORKLOADS") * $(wc -w <<< "$CONCS") ))
