@@ -20,6 +20,13 @@ import sys
 
 KEY = re.compile(r"\s*([A-Z_][A-Z0-9_]*)=")
 
+# Keys that must NOT be carried over. The repo pins images for the lab's
+# hardware - gfx1100 (W7900) and CUDA - and an Instinct node that silently
+# picked one of those would run the wrong architecture's build instead of
+# skipping the stack for want of an image. Image references and their digests
+# belong to the cluster alone; tool versions are what we want to share.
+SKIP = re.compile(r"(_IMAGE|_IMAGE_REPO|_SHA256|_REPO|_GIT|_REF|_BRANCH|_PRS|_ARCH)$")
+
 
 def keys(path: str) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -40,7 +47,7 @@ def main() -> int:
         return 2
     cluster, repo = sys.argv[1], sys.argv[2]
     have, want = keys(cluster), keys(repo)
-    missing = [k for k in want if k not in have]
+    missing = [k for k in want if k not in have and not SKIP.search(k)]
     if not missing:
         return 0
     with open(cluster, "a", encoding="utf-8") as f:

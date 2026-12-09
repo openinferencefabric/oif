@@ -73,6 +73,9 @@ cmd_sync() {
     rsync -a "$REPO/versions.env" "$H:$ROOT/bench/versions.env"
   fi
   on "chmod +x bench/*.sh bench/amd-fae/*.sh"
+  # a key the repo ADDS is absent from the cluster's own versions.env, and
+  # under set -u that is a crash mid-run, not a default
+  on "python3 bench/amd-fae/merge_versions.py versions.env bench/versions.env"
   say "synced"
 }
 

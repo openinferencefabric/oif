@@ -273,6 +273,21 @@ HF_FLAGS=(-v "$HF_HOME_HOST:/hf" -e HF_HOME=/hf)
 # Everything the container legitimately needs is passed with --env instead.
 APP_FLAGS=(--cleanenv --rocm --bind "$BENCH_TMP:/tmp" --bind "$HF_HOME_HOST:/hf" --env HF_HOME=/hf)
 
+[ -n "${HF_TOKEN:-}" ] && APP_FLAGS+=(--env "HF_TOKEN=$HF_TOKEN")
+
+# AITER is AMD's kernel library and it is CDNA/Instinct only. The suite
+# hard-set SGLANG_USE_AITER=0 because the W7900 is gfx1100 (RDNA), where AITER
+# does not work; on gfx94x/gfx95x leaving it off throws away most of the point
+# of an Instinct part. Decided from the GPU in front of us, so the W7900 keeps
+# exactly the behaviour it had and MI350P gets AITER with no second code path.
+GFX=$(rocminfo 2>/dev/null | grep -m1 -oE 'gfx[0-9a-z]+')
+case $GFX in
+  gfx94*|gfx95*) AITER_DEFAULT=1 ;;
+  *)             AITER_DEFAULT=0 ;;
+esac
+AITER=${BENCH_AITER:-$AITER_DEFAULT}
+say "GPU arch ${GFX:-unknown}: AITER=$AITER"
+
 # AITER's JIT needs a writable package directory, and a SIF has none.
 #
 # AITER compiles a missing kernel into $HOME/.aiter/jit/build and then imports
@@ -289,7 +304,8 @@ if [ "$CT_KIND" = apptainer ] && [ "$AITER" = 1 ]; then
   AITER_JIT_HOST=${BENCH_AITER_JIT_DIR:-$HOME/.oif-aiter-jit}
   first_img=$(image_of "$(awk '{print $1}' <<< "$STACKS")")
   if [ -n "$first_img" ]; then
-    jit_ctr=$(rt_oneshot "$first_img" "" python3 -c       'import aiter, os; print(os.path.join(os.path.dirname(aiter.__file__), "jit"))' 2>/dev/null | tr -d '' | tail -1)
+    jit_ctr=$(rt_oneshot "$first_img" "" python3 -c       'import aiter, os; print(os.path.join(os.path.dirname(aiter.__file__), "jit"))' 2>/dev/null | tr -d '
+' | tail -1)
     if [ -n "$jit_ctr" ]; then
       if [ ! -d "$AITER_JIT_HOST" ] || [ -z "$(ls -A "$AITER_JIT_HOST" 2>/dev/null)" ]; then
         say "seeding a writable AITER jit dir at $AITER_JIT_HOST (once)"
@@ -304,20 +320,6 @@ if [ "$CT_KIND" = apptainer ] && [ "$AITER" = 1 ]; then
     fi
   fi
 fi
-[ -n "${HF_TOKEN:-}" ] && APP_FLAGS+=(--env "HF_TOKEN=$HF_TOKEN")
-
-# AITER is AMD's kernel library and it is CDNA/Instinct only. The suite
-# hard-set SGLANG_USE_AITER=0 because the W7900 is gfx1100 (RDNA), where AITER
-# does not work; on gfx94x/gfx95x leaving it off throws away most of the point
-# of an Instinct part. Decided from the GPU in front of us, so the W7900 keeps
-# exactly the behaviour it had and MI350P gets AITER with no second code path.
-GFX=$(rocminfo 2>/dev/null | grep -m1 -oE 'gfx[0-9a-z]+')
-case $GFX in
-  gfx94*|gfx95*) AITER_DEFAULT=1 ;;
-  *)             AITER_DEFAULT=0 ;;
-esac
-AITER=${BENCH_AITER:-$AITER_DEFAULT}
-say "GPU arch ${GFX:-unknown}: AITER=$AITER"
 
 say "versions inside each image"
 : > "$OUT/images.jsonl"
