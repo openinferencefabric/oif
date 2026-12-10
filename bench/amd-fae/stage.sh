@@ -36,6 +36,26 @@ die() { printf 'stage: %s\n' "$*" >&2; exit 1; }
 # given here instead of being hard-coded there.
 ENV_PREFIX=${OIF_AMD_ENV:-}
 
+# ...and so can the ordinary form, `VLLM_EXTRA=... ./stage.sh run campaign ...`,
+# which is what anyone reaches for first. It used to stop here: those assignments
+# land in THIS script's environment on the client, and only OIF_AMD_ENV crossed
+# the ssh. Campaign 10799 lost --trust-remote-code exactly that way and the
+# engine died on the first config attribute it could not find - 'vit_hidden_size'
+# - which names neither the missing flag nor the hop that dropped it.
+for _v in MINUTES PART TP CTX PORT GPU_PCI VLLM_EXTRA SGLANG_EXTRA \
+          $(env | sed -n 's/^\(BENCH_[A-Z0-9_]*\)=.*/\1/p'); do
+  eval "_set=\${$_v+yes}"
+  [ "${_set:-}" = yes ] || continue
+  # an explicit OIF_AMD_ENV wins: it is the deliberate one
+  case " $ENV_PREFIX " in *" $_v="*) continue ;; esac
+  eval "_val=\$$_v"
+  ENV_PREFIX="$ENV_PREFIX $_v=$(printf '%q' "$_val")"
+done
+unset _v _set _val
+# Printed, not silent: a setting that vanishes between two hosts is the kind of
+# failure that reads as a model or hardware problem three hours later.
+[ -n "${ENV_PREFIX// /}" ] && printf '== forwarding:%s\n' "$ENV_PREFIX"
+
 on() {  # run a command in $ROOT on the cluster
   local enc; enc=$(printf 'cd %s && %s %s' "$ROOT" "$ENV_PREFIX" "$*" | base64 | tr -d '\n')
   if [ -n "$VIA" ]; then

@@ -191,3 +191,13 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   counters. `sandbox.py` now prints them on any selftest failure rather than making the next person spend another
   allocation learning nothing. Fifth and sixth instances of the same defect class in two days - a failure that is
   invisible downstream because the output is well formed.
+- B-8 (2026-12-10, campaign 10799): **the client's environment stopped at the client.** `stage.sh` forwarded
+  settings to the cluster only through `OIF_AMD_ENV`; the ordinary form, `VLLM_EXTRA=... ./stage.sh run campaign`,
+  puts them in stage.sh's own environment on the laptop, where they died. Both halves started vLLM without
+  `--trust-remote-code` and the engine failed at config load with `'NemotronH_Omni_Reasoning_V3_Config' object has
+  no attribute 'vit_hidden_size'. Did you mean: 'vision_hidden_size'?` - an error naming neither the missing flag
+  nor the hop that dropped it. stage.sh now forwards MINUTES, PART, TP, CTX, PORT, GPU_PCI, VLLM_EXTRA,
+  SGLANG_EXTRA and every BENCH_* that is set, prints what it forwards, and lets an explicit OIF_AMD_ENV win;
+  tests/unit/test_bench_stage.sh covers all four cases. Two things did work: `BENCH_CTX` reached the quality half
+  as 131072 from the profile, and `collect.py --verdict` returned rc=1 on both halves instead of filing four empty
+  hours as COMPLETED - which is the whole reason the cause was visible at all.
