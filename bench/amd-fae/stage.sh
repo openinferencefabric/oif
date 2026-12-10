@@ -86,16 +86,20 @@ cmd_sync() {
     # where the unit tests actually run. Without it the far side kept whatever
     # copy was pushed by hand once, and `bash tests/unit/test_bench_suite.sh`
     # there exercised code that no longer existed in the repo while reporting 0.
-    tar cz -C "$REPO" --exclude __pycache__ bench tests versions.env |
+    # --exclude .cache: tests/.cache holds 225 MB of downloaded tool binaries
+    # (promtool, the Run:ai and KAI charts). Tarring it pushed a quarter of a
+    # gigabyte over the laptop's ssh on every sync, which reset the connection
+    # rather than finishing.
+    tar cz -C "$REPO" --exclude __pycache__ --exclude .cache bench tests versions.env |
       ssh -o BatchMode=yes "$VIA" "tar xz -C $STAGE"
     ssh -o BatchMode=yes "$VIA" "ssh -o BatchMode=yes $H 'mkdir -p $ROOT/bench' &&
       rsync -a --delete -e 'ssh -o BatchMode=yes' $STAGE/bench/ $H:$ROOT/bench/ &&
-      rsync -a --delete -e 'ssh -o BatchMode=yes' $STAGE/tests/ $H:$ROOT/tests/ &&
+      rsync -a --delete --exclude .cache -e 'ssh -o BatchMode=yes' $STAGE/tests/ $H:$ROOT/tests/ &&
       rsync -a -e 'ssh -o BatchMode=yes' $STAGE/versions.env $H:$ROOT/bench/versions.env"
   else
     ssh -o BatchMode=yes "$H" "mkdir -p $ROOT/bench"
     rsync -a --delete --exclude '__pycache__' "$REPO/bench/" "$H:$ROOT/bench/"
-    rsync -a --delete --exclude '__pycache__' "$REPO/tests/" "$H:$ROOT/tests/"
+    rsync -a --delete --exclude '__pycache__' --exclude '.cache' "$REPO/tests/" "$H:$ROOT/tests/"
     rsync -a "$REPO/versions.env" "$H:$ROOT/bench/versions.env"
   fi
   # A Windows checkout can hand a script CRLF line endings, and a shebang then
