@@ -201,3 +201,17 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   tests/unit/test_bench_stage.sh covers all four cases. Two things did work: `BENCH_CTX` reached the quality half
   as 131072 from the profile, and `collect.py --verdict` returned rc=1 on both halves instead of filing four empty
   hours as COMPLETED - which is the whole reason the cause was visible at all.
+- B-8 (2026-12-10, campaign 10805): **the first run where every suite produced a real number, and the remaining
+  limits are the harness's, not the model's.** Engine args crossed both hops (`trust_remote_code: True`,
+  `max_model_len: 131072`, both parsers), functionality 6/6 with a ~78570-token long-context probe instead of
+  ~4860, perf 6/6 points, both halves rc=0, 3h27m on turin005. AA-LCR went from a fabricated 0.0 to **0.3** -
+  the HTTP 400s are gone, so the BENCH_CTX fix is confirmed - but 4 of 10 items now hit the 600s per-request
+  timeout, which counts as a wrong answer, so 0.3 is a floor over 6 valid items. `BENCH_SUITE_TIMEOUT_S` (1800 in
+  the profile) exists for that, and oif-bench.sh exports it into the child because a profile sets a shell
+  variable and common.py reads os.environ. IFBench stayed at 0.7 with the *same* 2 of 10 items truncated inside
+  the reasoning span at 16384 tokens, so that model's worst case needs more than four times its typical budget;
+  the profile now asks for 32768. SciCode failed 0/7 again, and the diagnostic earned its place: every counter is
+  ruled out (all five namespace limits ~3.09M, 4803 processes, RLIMIT_NPROC 1.5M), so EAGAIN is not exhaustion of
+  anything measurable. sandbox.py now also asks bwrap for one namespace at a time on failure - user, pid, net,
+  ipc, uts, cgroup, then all - because the next question is which namespace refuses, not how much is left. All
+  seven pass on an idle login node, which is why it has to run inside the job.

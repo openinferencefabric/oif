@@ -618,6 +618,9 @@ if [ "$cmd" = quality ]; then
       for suite in $QSUITES; do
         say "suite $suite"
         sdir="$OUT/raw/suite/$tag/$stack/$suite"; mkdir -p "$sdir"
+        # exported, not just set: a profile assigns a shell variable, and
+        # bench/suites/common.py reads this one from os.environ in the child.
+        BENCH_SUITE_TIMEOUT_S="${BENCH_SUITE_TIMEOUT_S:-600}" \
         "$SUITE_PY" "$HERE/suite.py" "http://127.0.0.1:$PORT/v1" "$model" "$sdir" "$suite" \
           --data-dir "$QDATA" --limit "$QLIMIT" --stack "$stack" \
           --max-tokens "${BENCH_SUITE_MAX_TOKENS:-4096}" \

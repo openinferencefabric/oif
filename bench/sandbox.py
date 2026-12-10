@@ -381,6 +381,34 @@ def _why_no_namespace() -> None:
     print("    a zero above is policy; a large number with EAGAIN is exhaustion,")
     print("    and the live count is per-UID across the whole node, not per-job.")
 
+    # Campaign 10805 printed the block above and ruled every counter out: all
+    # five limits ~3.09M, 4803 processes, RLIMIT_NPROC 1.5M. So the next
+    # question is not "how much is left" but "which namespace refuses", and
+    # that is answerable in a fraction of a second by asking for one at a time.
+    # The same flags succeed on an idle node, so whatever this is, it is a
+    # property of the loaded node and has to be caught here, in the job.
+    if not shutil.which("bwrap"):
+        return
+    print("  which namespace refuses (bwrap, one flag at a time):")
+    for label, flags in (
+        ("user", ["--unshare-user"]),
+        ("user+mount", ["--unshare-user", "--unshare-pid"]),
+        ("net", ["--unshare-user", "--unshare-net"]),
+        ("ipc", ["--unshare-user", "--unshare-ipc"]),
+        ("uts", ["--unshare-user", "--unshare-uts"]),
+        ("cgroup", ["--unshare-user", "--unshare-cgroup"]),
+        ("all", ["--unshare-all"]),
+    ):
+        argv = ["bwrap", "--ro-bind", "/", "/", *flags, "/bin/true"]
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=20,  # noqa: S603
+                               check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"    {label:<12} could not run: {e}")
+            continue
+        note = (p.stderr or "").strip().splitlines()
+        print(f"    {label:<12} rc={p.returncode}  {note[-1][:70] if note else 'ok'}")
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

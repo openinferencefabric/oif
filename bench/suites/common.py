@@ -22,13 +22,20 @@ Standard library only.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
-TIMEOUT = 600
+# Per request, and a request here is not a chat turn: AA-LCR sends ~100k tokens
+# of documents, so the server prefills for a minute or more before the first
+# output token, and a reasoning model then thinks for thousands more. Campaign
+# 10805 lost 4 of 10 AA-LCR items to this at 600s - and a timeout counts as a
+# wrong answer, so the score was a floor set by the clock rather than by the
+# model. Raise it with BENCH_SUITE_TIMEOUT_S for long-context work.
+TIMEOUT = int(os.environ.get("BENCH_SUITE_TIMEOUT_S") or 600)
 
 _OPEN = r"(?:think|thinking|reasoning|thought)"
 _SPAN = re.compile(rf"<{_OPEN}>.*?</{_OPEN}>", re.DOTALL | re.IGNORECASE)
