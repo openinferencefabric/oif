@@ -147,7 +147,8 @@ def _judge(judge: Endpoint, question: str, official: str, candidate: str) -> tup
 
 
 def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
-        judge: Endpoint | None = None, **_: Any) -> dict[str, Any]:
+        max_tokens: int = 4096, judge: Endpoint | None = None,
+        **_: Any) -> dict[str, Any]:
     questions = load_questions(data_dir)
     if limit:
         questions = questions[:limit]
@@ -156,6 +157,7 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
     mode = "external" if judge else "self"
 
     correct = errors = skipped = 0
+    first_error = ""
     detail = (out_dir / "aalcr.jsonl").open("w", encoding="utf-8")
     for q in questions:
         category = q.get("document_category") or q.get("parent_category") or ""
@@ -184,10 +186,11 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
         answer, _reasoning, err = endpoint.chat(
             [{"role": "user", "content": PROMPT.format(
                 documents_text=documents_text, question=question)}],
-            max_tokens=4096,
+            max_tokens=max_tokens,
         )
         if err:
             errors += 1
+            first_error = first_error or err
             detail.write(json.dumps({"question_id": q.get("question_id"), "error": err}) + "\n")
             continue
         official = "; ".join(q["answer_criteria"])
@@ -204,7 +207,9 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
     return {
         "task": "aalcr",
         "n_samples": scored,
+        "generations": scored,
         "errors": errors,
+        "first_error": first_error,
         "skipped": skipped,
         "judge_mode": mode,
         "comparable": mode == "external",

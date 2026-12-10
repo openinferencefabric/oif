@@ -98,7 +98,12 @@ def _follows(row: dict[str, Any], response: str, registry: dict[str, Any],
 
 
 def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
-        **_: Any) -> dict[str, Any]:
+        max_tokens: int = 4096, **_: Any) -> dict[str, Any]:
+    # max_tokens is a knob because a reasoning model spends it on thinking
+    # before it writes the answer: campaign 10777 lost 2 of 10 items to
+    # "truncated inside the reasoning span" at 4096, and a truncated answer
+    # scores as an instruction the model failed to follow. The budget is a
+    # property of the model under test, not of IFBench.
     rows = load_dataset(data_dir)
     if limit:
         rows = rows[:limit]
@@ -107,14 +112,16 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
     strict_prompt = loose_prompt = 0
     strict_inst = loose_inst = inst_total = 0
     errors = 0
+    first_error = ""
     detail = (out_dir / "ifbench.jsonl").open("w", encoding="utf-8")
     for i, row in enumerate(rows, 1):
         # temperature 0, as the paper specifies for generation
         answer, reasoning, err = endpoint.chat(
-            [{"role": "user", "content": row["prompt"]}], max_tokens=4096
+            [{"role": "user", "content": row["prompt"]}], max_tokens=max_tokens
         )
         if err:
             errors += 1
+            first_error = first_error or err
         s = _follows(row, answer, registry, loose=False)
         ll = _follows(row, answer, registry, loose=True)
         strict_prompt += bool(s) and all(s)
@@ -136,7 +143,9 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
     return {
         "task": "ifbench",
         "n_samples": len(rows),
+        "generations": len(rows),
         "errors": errors,
+        "first_error": first_error,
         "scores": {
             "prompt_level_strict_acc": round(strict_prompt / n, 4),
             "prompt_level_loose_acc": round(loose_prompt / n, 4),

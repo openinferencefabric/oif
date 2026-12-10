@@ -63,7 +63,7 @@ OUT=${BENCH_OUT:-/var/tmp/oif-bench/$(date +%Y%m%d-%H%M)}
 # A per-run /tmp also stops two users on one node from corrupting each other.
 BENCH_TMP=${BENCH_TMP:-$OUT/tmp}
 HF_HOME_HOST=${HF_HOME_HOST:-/var/tmp/oif-bench/hf}
-PORT=8000; CTX=8192; MAXT=${BENCH_MAX_START_TEMP_C:-60}
+PORT=8000; CTX=${BENCH_CTX:-8192}; MAXT=${BENCH_MAX_START_TEMP_C:-60}
 
 # Where AIPerf runs.
 #
@@ -107,6 +107,16 @@ while [ $# -gt 0 ]; do case $1 in
 [ -f "$HERE/profiles/$PROFILE.env" ] || die "no profile $PROFILE in bench/profiles"
 # shellcheck source=/dev/null
 . "$HERE/profiles/$PROFILE.env"
+# The engine argument strings were built above, before the profile was sourced,
+# so a profile that sets BENCH_CTX would otherwise have no effect. It has to:
+# AA-LCR prompts average ~100k tokens, and at the 8192 default every one of
+# them came back "maximum context length is 8192 tokens" in campaign 10777 -
+# ten HTTP 400s that the suite then reported as accuracy 0.0.
+if [ "${BENCH_CTX:-$CTX}" != "$CTX" ]; then
+  VLLM_ARGS=${VLLM_ARGS/--max-model-len $CTX/--max-model-len $BENCH_CTX}
+  SGLANG_ARGS=${SGLANG_ARGS/--context-length $CTX/--context-length $BENCH_CTX}
+  CTX=$BENCH_CTX
+fi
 WORKLOADS=$BENCH_WORKLOADS; CONCS=$BENCH_CONCURRENCY; DUR=$BENCH_DURATION_S; REPEATS=${REPEATS:-$BENCH_REPEATS}
 # B-1a: one oif bench per node (ADR-009: one GPU under load at a time; the server has one fixed port). The lock file
 # holds the PID of the run that has it; containers never inherit it (ct closes fd 8), so it ends with this script.
@@ -610,6 +620,7 @@ if [ "$cmd" = quality ]; then
         sdir="$OUT/raw/suite/$tag/$stack/$suite"; mkdir -p "$sdir"
         "$SUITE_PY" "$HERE/suite.py" "http://127.0.0.1:$PORT/v1" "$model" "$sdir" "$suite" \
           --data-dir "$QDATA" --limit "$QLIMIT" --stack "$stack" \
+          --max-tokens "${BENCH_SUITE_MAX_TOKENS:-4096}" \
           --python "${BENCH_SANDBOX_PYTHON:-$SUITE_PY}" \
           ${BENCH_JUDGE_URL:+--judge-url "$BENCH_JUDGE_URL"} \
           ${BENCH_JUDGE_MODEL:+--judge-model "$BENCH_JUDGE_MODEL"} \

@@ -59,24 +59,30 @@ cmd_sync() {
   # --delete keeps the far side identical to the repo: a stale script that
   # still runs is worse than a missing one, because the results look fine.
   if [ -n "$VIA" ]; then
-    ssh -o BatchMode=yes "$VIA" "rm -rf $STAGE/bench && mkdir -p $STAGE/bench"
+    ssh -o BatchMode=yes "$VIA" "rm -rf $STAGE/bench $STAGE/tests && mkdir -p $STAGE/bench"
     # tar over ssh, not rsync: a Windows client has no rsync. Both remote hops
     # are Linux and do, so only the first leg needs this.
-    tar cz -C "$REPO" --exclude __pycache__ bench versions.env |
+    # tests travels too: the cluster is where a working python3 lives, so it is
+    # where the unit tests actually run. Without it the far side kept whatever
+    # copy was pushed by hand once, and `bash tests/unit/test_bench_suite.sh`
+    # there exercised code that no longer existed in the repo while reporting 0.
+    tar cz -C "$REPO" --exclude __pycache__ bench tests versions.env |
       ssh -o BatchMode=yes "$VIA" "tar xz -C $STAGE"
     ssh -o BatchMode=yes "$VIA" "ssh -o BatchMode=yes $H 'mkdir -p $ROOT/bench' &&
       rsync -a --delete -e 'ssh -o BatchMode=yes' $STAGE/bench/ $H:$ROOT/bench/ &&
+      rsync -a --delete -e 'ssh -o BatchMode=yes' $STAGE/tests/ $H:$ROOT/tests/ &&
       rsync -a -e 'ssh -o BatchMode=yes' $STAGE/versions.env $H:$ROOT/bench/versions.env"
   else
     ssh -o BatchMode=yes "$H" "mkdir -p $ROOT/bench"
     rsync -a --delete --exclude '__pycache__' "$REPO/bench/" "$H:$ROOT/bench/"
+    rsync -a --delete --exclude '__pycache__' "$REPO/tests/" "$H:$ROOT/tests/"
     rsync -a "$REPO/versions.env" "$H:$ROOT/bench/versions.env"
   fi
   # A Windows checkout can hand a script CRLF line endings, and a shebang then
   # resolves to `bash\r`: "/usr/bin/env: 'bash\r': No such file or directory",
   # which names neither the file nor the cause. Strip them on arrival rather
   # than depend on every editor and git setting on the client agreeing.
-  on "sed -i 's/\\r\$//' bench/*.sh bench/amd-fae/*.sh bench/*.py bench/suites/*.py bench/amd-fae/*.py"
+  on "sed -i 's/\\r\$//' bench/*.sh bench/amd-fae/*.sh bench/*.py bench/suites/*.py bench/amd-fae/*.py tests/unit/*.sh tests/unit/lib.sh"
   on "chmod +x bench/*.sh bench/amd-fae/*.sh"
   # a key the repo ADDS is absent from the cluster's own versions.env, and
   # under set -u that is a crash mid-run, not a default

@@ -170,3 +170,24 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   been reporting success) and leaves 10753/perf and 10758/quality alone. Third instance today of one defect class -
   a missing dataset scored as zero, a selftest passing because nothing ran, a failed run exiting 0 - all of them
   invisible downstream because the output was well formed.
+- B-8 (2026-12-09, campaign 10777): **the first full suite run, and two of three suites reported failures as
+  scores.** The campaign completed, both halves returned rc=0, the report said "2/2 benchmarks scored", and the
+  perf half is sound (6/6 points, 69.4 tok/s at c=1 up to 377.5 at c=32, 0 errors). The quality half was not.
+  *AA-LCR scored accuracy 0.0 on ten items, every one of which was an HTTP 400:* the server is started with
+  `--max-model-len 8192` and AA-LCR's document sets average ~100k tokens, so no prompt ever reached the model.
+  aalcr.py's own docstring predicted exactly this ("a 100k-token prompt against a model served with a 4k context
+  window fails as a serving-configuration error, which is worth finding") and the code then buried it as a zero.
+  Fixed in three places: `BENCH_CTX` (profile `quality-suite` sets 131072, and oif-bench.sh rebuilds the engine
+  argument after the profile is sourced, since the profile is read *after* the defaults are built); suite.py
+  refuses to record a score when `errors >= generations`, writing rc=1 and the first error instead; a partial
+  failure still scores but prints that the number is a floor and by how much. *IFBench scored 0.7 with 2 of 10
+  generations "truncated inside the reasoning span":* a reasoning model spends its budget thinking before it
+  answers, and a cut-off answer scores as an instruction it failed to follow. `BENCH_SUITE_MAX_TOKENS` (16384 in
+  the profile) now threads through `suite.py --max-tokens` to all three suites. *SciCode did not run at all:* the
+  sandbox selftest failed 0/7 with "bwrap: Creating new namespace failed: Resource temporarily unavailable" on
+  turin003 - but the identical bwrap command, minimal and full, succeeds in a batch step on turin004 (probe job
+  10796: max_user_namespaces 3091514, no pids controller, RLIMIT_NPROC 1.5M, `unshare --user` rc=0). So it is not
+  policy; EAGAIN is a count being exhausted while the engine is loaded, and the campaign log recorded none of the
+  counters. `sandbox.py` now prints them on any selftest failure rather than making the next person spend another
+  allocation learning nothing. Fifth and sixth instances of the same defect class in two days - a failure that is
+  invisible downstream because the output is well formed.

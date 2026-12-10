@@ -55,6 +55,9 @@ def main() -> int:
     ap.add_argument("suite", nargs="?", choices=sorted(SUITES))
     ap.add_argument("--data-dir", default="", help="where fetch_data.py put the datasets")
     ap.add_argument("--limit", type=int, default=0, help="first N items; 0 = all")
+    ap.add_argument("--max-tokens", type=int, default=4096,
+                    help="generation budget per item; a reasoning model spends "
+                         "most of it thinking before it answers")
     ap.add_argument("--python", default="", help="interpreter for sandboxed code")
     ap.add_argument("--timeout", type=int, default=300, help="per sandboxed execution")
     ap.add_argument("--mem-mb", type=int, default=8192, help="per sandboxed execution")
@@ -96,6 +99,7 @@ def main() -> int:
     endpoint = Endpoint(args.base_url, args.model)
     kw: dict[str, object] = {
         "limit": args.limit,
+        "max_tokens": args.max_tokens,
         "timeout_s": args.timeout,
         "mem_mb": args.mem_mb,
     }
@@ -120,6 +124,25 @@ def main() -> int:
         traceback.print_exc()
         return 1
 
+    # Every generation failed, so the "score" counts failures, not wrong
+    # answers. Campaign 10777 served the model with an 8192-token context,
+    # all ten of AA-LCR's ~100k-token prompts came back HTTP 400, and the
+    # suite reported accuracy 0.0 - a serving misconfiguration dressed up as
+    # a quality regression, and indistinguishable from one in the table. The
+    # docstring above promises this does not happen for an absent dataset; a
+    # dead endpoint deserves the same treatment.
+    gens = int(result.get("generations") or 0)
+    errors = int(result.get("errors") or 0)
+    if gens and errors >= gens:
+        reason = result.get("first_error") or "every generation failed"
+        print(f"suite: {args.suite} scored nothing - {errors}/{gens} generations "
+              f"failed:\n  {reason}", file=sys.stderr)
+        row = {"type": "quality", "model": args.model, "stack": args.stack,
+               "task": args.suite, "rc": 1, "scores": {}, "n_samples": result.get("n_samples"),
+               "generations": gens, "errors": errors, "error": reason}
+        (out_dir / "results.jsonl").open("a", encoding="utf-8").write(json.dumps(row) + "\n")
+        return 1
+
     row = {"type": "quality", "model": args.model, "stack": args.stack, "rc": 0,
            "seconds": round(time.time() - t0, 1),
            "calls": endpoint.calls, "call_failures": endpoint.failures, **result}
@@ -130,6 +153,13 @@ def main() -> int:
     for k, v in result["scores"].items():
         if k != headline:
             print(f"   {'':<22} {v}  ({k})")
+    if errors:
+        # Partial failures still score, because most of the run is real - but
+        # a failed generation counts as a wrong answer, so the number is a
+        # floor and the reader has to be told by how much.
+        print(f"   warning: {errors}/{gens} generations failed and count as wrong; "
+              f"the score is a floor. first: "
+              f"{(result.get('first_error') or '')[:120]}")
     if result.get("note"):
         print(f"   note: {result['note']}")
     return 0

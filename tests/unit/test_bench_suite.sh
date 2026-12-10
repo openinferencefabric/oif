@@ -157,4 +157,42 @@ grep -q "^DYNAMO_ROCM_IMAGE_REPO=" <<< "$merged" && fail "image repos stay clust
 eq "$(grep -c '^BENCH_VLLM_IMAGE=' <<< "$merged")" "1" "the cluster's own pin is left alone"
 grep -q "cluster-own-pin" <<< "$merged" || fail "the cluster's own pin must survive the merge"
 
+
+# ------------------------------------------------- a suite where every generation failed is not a score of zero
+#
+# Campaign 10777 served the model with an 8192-token context and sent AA-LCR's ~100k-token prompts at it. All ten
+# came back HTTP 400 before the model saw a word, and the suite reported "aalcr 0.0 (accuracy)" with rc=0 - a
+# serving misconfiguration that reads, in the table, exactly like a model that got every question wrong.
+guard_py() { "$PY" -c "
+import json, sys, types
+sys.path.insert(0, '$ROOT')
+import bench.suite as S
+errors = int(sys.argv[2])
+fake = types.ModuleType('oif_fake_suite')
+fake.run = lambda ep, dd, od, **kw: {
+    'task': 'fake', 'n_samples': 10, 'generations': 10, 'errors': errors,
+    'first_error': 'HTTP 400: maximum context length is 8192 tokens',
+    'scores': {'accuracy': 0.0}, 'headline': 'accuracy'}
+sys.modules['oif_fake_suite'] = fake
+S.SUITES['fake'] = ('oif_fake_suite', False, 'test double')
+sys.argv = ['suite.py', 'http://127.0.0.1:1/v1', 'm', sys.argv[1], 'fake']
+print('rc', S.main())
+" "$1" "$2" 2>&1; }
+
+out=$(guard_py "$SANDBOX/allfail" 10)
+grep -q "rc 1" <<< "$out" || fail "a suite whose every generation failed must exit 1, got: $out"
+row=$(cat "$SANDBOX/allfail/results.jsonl")
+eq "$("$PY" -c "import json,sys; print(json.loads(sys.stdin.read())['rc'])" <<< "$row")" "1" \
+   "the recorded row must carry rc=1"
+eq "$("$PY" -c "import json,sys; print(json.loads(sys.stdin.read())['scores'])" <<< "$row")" "{}" \
+   "a run that scored nothing must record no score, not a zero"
+grep -q "maximum context length" <<< "$row" || fail "the row must name the cause, not just the absence"
+
+# a partial failure is different: most of the run is real, so it scores - but the number is a floor and says so.
+out=$(guard_py "$SANDBOX/partfail" 2)
+grep -q "rc 0" <<< "$out" || fail "2 of 10 failed generations must still produce a score, got: $out"
+grep -q "floor" <<< "$out" || fail "a partial failure must warn that the score is a floor"
+eq "$("$PY" -c "import json,sys; print(json.loads(sys.stdin.read())['scores']['accuracy'])" \
+      < "$SANDBOX/partfail/results.jsonl")" "0.0" "the partial run keeps its score"
+
 finish

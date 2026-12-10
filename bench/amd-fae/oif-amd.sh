@@ -428,9 +428,15 @@ cmd_logs() {
   local j=${1:-}
   [ -n "$j" ] || j=$(cat "$ROOT/last-job" 2>/dev/null)
   [ -n "$j" ] || die "no job id and no $ROOT/last-job"
+  # `|| true`: a job has a log under runs/ OR serve/, never both, so one of
+  # these globs always matches nothing and ls exits 2. Its message goes to
+  # /dev/null, pipefail propagates the 2, and `set -e` then killed the whole
+  # command before it printed a thing - `oif-amd.sh logs <id>` returned exit 2
+  # with zero bytes on stdout and stderr, which reads as "no output yet"
+  # rather than as a defect in the command itself.
   local f
-  f=$(ls -t "$ROOT"/runs/*-"$j".log "$ROOT"/serve/*-"$j".log 2>/dev/null | head -1)
-  [ -n "$f" ] || die "no log for job $j"
+  f=$(ls -t "$ROOT"/runs/*-"$j".log "$ROOT"/serve/*-"$j".log 2>/dev/null | head -1 || true)
+  [ -n "$f" ] || die "no log for job $j (looked in $ROOT/runs and $ROOT/serve)"
   say "$f"
   tr -d '\r' < "$f" | grep -vE '^Fetching|^Hint|gocryptfs|bind mounts|^\[aiter\]' | tail -40
 }

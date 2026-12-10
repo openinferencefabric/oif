@@ -275,7 +275,7 @@ def _test_script(previous_code: str, code: str, step_id: str, tests: list[str],
 
 def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
         python: str | None = None, timeout_s: int = 300, mem_mb: int = 8192,
-        **_: Any) -> dict[str, Any]:
+        max_tokens: int = 4096, **_: Any) -> dict[str, Any]:
     import sys  # noqa: PLC0415
 
     problems = load_problems(data_dir)
@@ -290,7 +290,8 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
 
     py = python or sys.executable
     sub_correct = sub_total = prob_correct = 0
-    gen_errors = 0
+    gen_errors = gens = 0
+    first_error = ""
     detail = (out_dir / "scicode.jsonl").open("w", encoding="utf-8")
 
     for problem in problems:
@@ -304,12 +305,14 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
                 continue
             prompt, previous_code = _prompt(problem, idx, generated)
             answer, _reasoning, err = endpoint.chat(
-                [{"role": "user", "content": prompt}], max_tokens=4096
+                [{"role": "user", "content": prompt}], max_tokens=max_tokens
             )
             code = fenced_code(answer)
             generated[idx] = code
+            gens += 1
             if err:
                 gen_errors += 1
+                first_error = first_error or err
 
             step_id = steps[idx]["step_number"]
             tests = steps[idx]["test_cases"]
@@ -339,7 +342,12 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
     return {
         "task": "scicode",
         "n_samples": len(problems),
+        # not n_samples: SciCode generates once per *subproblem*, so the
+        # denominator the error count is measured against is not the problem
+        # count. suite.py uses this one.
+        "generations": gens,
         "errors": gen_errors,
+        "first_error": first_error,
         "scores": {
             "main_problem_resolve_rate": round(prob_correct / (len(problems) or 1), 4),
             "subproblem_resolve_rate": round(sub_correct / (sub_total or 1), 4),

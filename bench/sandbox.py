@@ -344,7 +344,42 @@ def selftest(python: str = sys.executable) -> int:
             if not res.sandboxed:
                 print(f"  {'':<20} {'':<5} (unsandboxed - OIF_SANDBOX_UNSAFE)")
     print(f"sandbox selftest: {len(CHECKS) - failures}/{len(CHECKS)} checks passed")
+    if failures:
+        _why_no_namespace()
     return 1 if failures else 0
+
+
+def _why_no_namespace() -> None:
+    """Print what distinguishes a policy refusal from a transient shortage.
+
+    Campaign 10777 failed all seven checks with "bwrap: Creating new namespace
+    failed: Resource temporarily unavailable" on turin003, while the identical
+    bwrap command succeeded on an idle turin004 minutes later. EAGAIN from
+    unshare() is a *count* being exhausted, not a permission being denied - and
+    the counters below are the ones that can exhaust. Without them in the log,
+    the next person re-runs a three-hour allocation to learn the same nothing.
+    """
+    print("  diagnosis (EAGAIN here means a limit was reached, not a policy):")
+    for path in ("/proc/sys/user/max_user_namespaces",
+                 "/proc/sys/user/max_mnt_namespaces",
+                 "/proc/sys/user/max_pid_namespaces",
+                 "/proc/sys/user/max_cgroup_namespaces",
+                 "/proc/sys/user/max_net_namespaces"):
+        try:
+            value = Path(path).read_text(encoding="utf-8").strip()
+        except OSError as e:
+            value = f"unreadable ({e.strerror})"
+        print(f"    {path:<42} {value}")
+    try:
+        procs = len([p for p in Path("/proc").iterdir() if p.name.isdigit()])
+        print(f"    {'processes on this node':<42} {procs}")
+    except OSError:
+        pass
+    if resource is not None:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+        print(f"    {'RLIMIT_NPROC (soft/hard)':<42} {soft}/{hard}")
+    print("    a zero above is policy; a large number with EAGAIN is exhaustion,")
+    print("    and the live count is per-UID across the whole node, not per-job.")
 
 
 def main() -> int:
