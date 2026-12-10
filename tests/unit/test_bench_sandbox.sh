@@ -45,6 +45,35 @@ rc=$?
 grep -qE "OIF_SANDBOX_UNSAFE|no POSIX resource limits" <<< "$out" ||
   fail "refusal must name the reason: $out"
 
+# ------------------------------------------- the process cap must not be applied to bwrap itself
+# Campaigns 10777, 10805, 10866 and 10880 failed all seven selftest checks on a loaded compute node
+# with "bwrap: Creating new namespace failed: Resource temporarily unavailable", while the identical
+# bwrap command succeeded on an idle node - and in 10880 succeeded seven times from the same process
+# seconds after the checks failed. The namespaces were never the problem.
+#
+# RLIMIT_NPROC is counted per real UID across the whole machine, not per process tree. Setting it to
+# 256 in the preexec and then letting bwrap clone() makes that clone fail with EAGAIN whenever the
+# UID already owns more than 256 processes, which is what a busy node looks like and is exactly why
+# an idle one worked. The cap belongs inside the user namespace, where the UID's count starts near
+# zero and the limit actually bounds a fork bomb. This assertion reads arguments, so it needs no bwrap.
+# Read rather than execute: `resource` is POSIX-only, so a monkeypatched setrlimit would make this
+# assertion unrunnable on the machine that stages the runs.
+# The paths arrive as arguments, not inside the -c string: the shell that stages these runs
+# rewrites a path it passes as an argument and leaves one embedded in inline code alone.
+caps=$("$PY" -c "
+import inspect, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import sandbox as S
+src = inspect.getsource(S.Sandbox._limits)
+body = [l for l in src.splitlines() if 'setrlimit' in l]
+print('NPROC_OUTSIDE' if any('RLIMIT_NPROC' in l for l in body) else 'nproc_not_outside')
+box = S.Sandbox(workdir=pathlib.Path(sys.argv[2]), nproc=7)
+print(' '.join(box._argv(['/bin/true'])))
+" "$ROOT/bench" "$SANDBOX/w5" 2>&1)
+eq "$(sed -n 1p <<< "$caps")" "nproc_not_outside" "RLIMIT_NPROC must not be set on the bwrap process:"
+grep -q "ulimit -u 7" <<< "$caps" || fail "the process cap must be applied inside the sandbox: $(sed -n 2p <<< "$caps")"
+grep -q -- "--unshare-all" <<< "$caps" || fail "the inner wrapper must not displace the namespace flags"
+
 if ! command -v bwrap >/dev/null 2>&1; then
   echo "      SKIP: bwrap not installed; isolation assertions need a Linux host with bubblewrap"
   echo "      (the refusal path above was still checked)"

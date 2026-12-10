@@ -182,11 +182,28 @@ class Sandbox:
             # caller's terminal with TIOCSTI
             "--new-session",
         ]
-        return argv + cmd
+        # The process cap, applied here rather than in _limits. Inside the user
+        # namespace the UID's process count starts near zero, so `nproc` bounds
+        # what this sandbox forks instead of colliding with whatever else the
+        # caller is already running on a shared node. `exec "$@"` keeps the
+        # command out of the shell's parsing, and the exec means no extra
+        # process survives to take the timeout kill in its place.
+        return argv + ["/bin/sh", "-c", f'ulimit -u {self.nproc} 2>/dev/null; exec "$@"', "sh", *cmd]
 
     def _limits(self) -> None:  # pragma: no cover - runs in the child
+        """Limits for the bwrap process, which still runs as the caller's UID.
+
+        RLIMIT_NPROC is deliberately NOT here. It is counted per real UID across
+        the whole machine rather than per process tree, so capping it at `nproc`
+        and then letting bwrap clone() the new namespaces makes that clone fail
+        with EAGAIN as soon as the UID already owns more than `nproc` processes.
+        That is what a busy compute node looks like, and it is why campaigns
+        10777, 10805, 10866 and 10880 failed all seven checks with "Creating new
+        namespace failed: Resource temporarily unavailable" while an idle node
+        passed and a bare bwrap on the failing node succeeded seconds later.
+        The cap is applied inside the sandbox instead - see _argv.
+        """
         resource.setrlimit(resource.RLIMIT_AS, (self.mem_mb << 20,) * 2)
-        resource.setrlimit(resource.RLIMIT_NPROC, (self.nproc,) * 2)
         resource.setrlimit(resource.RLIMIT_FSIZE, (self.fsize_mb << 20,) * 2)
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         os.setsid()

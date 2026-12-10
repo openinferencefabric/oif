@@ -215,3 +215,19 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   anything measurable. sandbox.py now also asks bwrap for one namespace at a time on failure - user, pid, net,
   ipc, uts, cgroup, then all - because the next question is which namespace refuses, not how much is left. All
   seven pass on an idle login node, which is why it has to run inside the job.
+- B-8 (2026-12-10, campaign 10880): **SciCode's sandbox failure, after four campaigns, is ours and not the
+  cluster's.** The per-namespace bisect added after 10805 settled it by refuting the question it was built to
+  answer: inside the failing job, all seven bwrap invocations - user, pid, net, ipc, uts, cgroup and
+  `--unshare-all` - returned rc=0 seconds *after* all seven selftest checks had failed with "Creating new
+  namespace failed: Resource temporarily unavailable". The namespaces were never refused. The difference is in
+  the arguments: `Sandbox.run` passed `preexec_fn=self._limits`, and `_limits` set `RLIMIT_NPROC` to 256.
+  RLIMIT_NPROC is counted per real UID across the whole machine, not per process tree, so capping it at 256 and
+  then letting bwrap `clone()` the namespaces makes that clone return EAGAIN whenever the UID already owns more
+  than 256 processes. That is what a loaded compute node looks like under a running vLLM server, and it is
+  exactly why the identical command passed on an idle turin004 (probe 10796) and why a bare bwrap passed on the
+  failing node. Two hypotheses died on the way and both are worth remembering: it was not namespace exhaustion
+  (every counter ~3.09M) and it was not a policy refusal (every unshare flag works). The cap now lives inside
+  the sandbox - `/bin/sh -c 'ulimit -u N; exec "$@"'` after the bwrap flags - where the user namespace gives the
+  UID a fresh count and the limit actually bounds a fork bomb, which is what it was for. The lesson that
+  generalises: **a diagnostic that does not reproduce the caller's conditions can rule out the truth.** The
+  bisect ran bwrap through `subprocess.run` with no preexec, so it could never have failed.
