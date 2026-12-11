@@ -231,3 +231,15 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   UID a fresh count and the limit actually bounds a fork bomb, which is what it was for. The lesson that
   generalises: **a diagnostic that does not reproduce the caller's conditions can rule out the truth.** The
   bisect ran bwrap through `subprocess.run` with no preexec, so it could never have failed.
+
+- **2026-12-11, campaign 10916: the sandbox fix holds, and a floor is not an excuse.** Selftest 7/7 with the
+  engine already serving on the node, so the pass came from the loaded condition that produced the failure
+  rather than from an idle node - which matters, because an idle node is exactly what masked the bug for four
+  campaigns. SciCode scored 0.2 main-problem / 0.2881 sub-problem over 59 sub-problems. Two things the numbers
+  say that the scores do not: raising `BENCH_SUITE_MAX_TOKENS` is now ruled out as the IFBench fix - the **same
+  two of ten** items truncate at 4096, 16384 and 32768, and an 8x budget that moves nothing is not a budget
+  problem - and `BENCH_SUITE_TIMEOUT_S=1800` did not reduce AA-LCR's timeout count below the four it had at
+  600s, so that setting was raised on the same mistaken reading. Both were changed because a number looked
+  wrong, not because the mechanism was understood; the suite's own principle applies to its own settings.
+  Budget note: 10880 spent ~2h of an 8h wall on four AA-LCR generations that produced nothing, which is why
+  10916 runs at `MINUTES=2880`.

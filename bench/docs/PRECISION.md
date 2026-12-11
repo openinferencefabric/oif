@@ -139,7 +139,7 @@ What is built, and what is not, as of 2026-12-10:
 | Serve and measure any OpenAI-compatible checkpoint, any format the engine accepts | **works** |
 | Several formats in one campaign, same card and engine | **works** (pass them as `--models`) |
 | Functionality probes per format before scoring | **works** |
-| Quality suites per format (IFBench, SciCode, AA-LCR) | **works**; SciCode's sandbox is failing on our cluster and is under diagnosis |
+| Quality suites per format (IFBench, SciCode, AA-LCR) | **works**, SciCode included: its sandbox failed four campaigns on a process-limit bug, now fixed, selftest 7/7 |
 | GPU telemetry: busy, VRAM, power, temperature, clocks | **works** on AMD (`amdgpu` sysfs) |
 | A format-vs-format delta table with a noise verdict | **not built.** The report computes that verdict for *stack* pairs (Dynamo vs engine), not model pairs. Today you compare the rows by hand. |
 | Automatic detection of which format a checkpoint is, and whether this GPU runs it natively or weight-only | **not built.** It is the single most useful thing to add next: a run that is silently on a Marlin fallback is a well-formed wrong answer about the format. |

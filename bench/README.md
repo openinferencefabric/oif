@@ -133,8 +133,12 @@ Known gaps, stated rather than omitted:
 - Agentic benchmarks needing one container per task (Terminal-Bench 2.1, DeepSWE v1.1,
   NL2Repo, Agents' Last Exam) cannot run rootless without a subuid range. `suite.py --list`
   names each one and why.
-- SciCode's sandbox currently fails on our MI350P cluster. Under diagnosis, instrumented,
-  and reported as a failure rather than as a score of zero.
+- SciCode's sandbox failed four consecutive campaigns on our MI350P cluster, and was
+  reported as a failure rather than as a score of zero throughout. Fixed: the suite was
+  capping `RLIMIT_NPROC` on the `bwrap` process itself, which is counted per UID across the
+  machine rather than per process tree, so the cap collided with whatever else the user was
+  already running. The cap now applies inside the sandbox. Selftest 7/7 and a scored run on
+  a loaded node confirm it.
 
 ## Licence
 
