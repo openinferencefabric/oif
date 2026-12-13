@@ -21,18 +21,12 @@ SB=$ROOT/bench/sandbox.py
 # to lie, not about the isolation itself.
 
 # it must not import anything outside the standard library: it runs under the
-# cluster's system interpreter, where nothing can be installed
-mods=$("$PY" -c "
-import ast, sys
-src = open('$SB', encoding='utf-8').read()
-names = set()
-for n in ast.walk(ast.parse(src)):
-    if isinstance(n, ast.Import):
-        names.update(a.name.split('.')[0] for a in n.names)
-    elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
-        names.add(n.module.split('.')[0])
-print(' '.join(sorted(names - set(sys.stdlib_module_names))))
-" 2>/dev/null)
+# cluster's system interpreter, where nothing can be installed.
+# This was inlined here and used sys.stdlib_module_names, which the cluster's
+# Python 3.9 does not have - and the crash went to /dev/null, so the assertion
+# passed on every cluster run having checked nothing. stderr is kept now, so a
+# broken checker fails instead of reading as "clean".
+mods=$("$PY" "$ROOT/tests/unit/stdlib_only.py" "$SB" 2>&1)
 eq "$mods" "" "sandbox.py must be standard library only"
 
 # without bwrap and without the explicit override, it raises rather than running

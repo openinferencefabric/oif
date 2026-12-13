@@ -243,3 +243,116 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   wrong, not because the mechanism was understood; the suite's own principle applies to its own settings.
   Budget note: 10880 spent ~2h of an 8h wall on four AA-LCR generations that produced nothing, which is why
   10916 runs at `MINUTES=2880`.
+
+- **2026-12-12, campaign 10916 finished: the measurement window is shorter than the measurement.** `decode`
+  at c=32 (OSL 1024) returned no number at all, and the engine was not at fault: the warmup phase completed
+  32/32 requests with 0 errors in 89.7s immediately before. The profiling window is `BENCH_DURATION_S` plus
+  `--benchmark-grace-period 60`, and that 60 is a **constant in bench/oif-bench.sh**, not derived from the
+  workload. At the `quick` profile that is a 90s window for a generation that takes ~90s, so AIPerf sent 32,
+  completed 0, cancelled 32 and exported nothing. The general shape: **a fixed grace period is a bet that
+  request latency is bounded, and concurrency x output length is exactly what unbounds it.** The `full`
+  profile is not safe either - 60s duration, concurrency to 64 - so the comparable run would lose its top
+  decode points, and would lose them silently enough to look like a hardware limit. Size the window from
+  ISL/OSL and concurrency. Second note: the HTML report is honest here ("Points with failed runs or request
+  errors: 1"); only the console line, "6 points, 6 medians", reads as six medians when one group has none -
+  it counts aggregate rows, not scored ones. Third: four campaigns have now returned IFBench 0.7 and AA-LCR
+  0.3 on the same checkpoint, which is a reproducibility result worth having - and a reminder that all four
+  were NVFP4. The FP8 half of the precision comparison, the reason the suite exists, has still never run.
+
+- **2026-12-12, the blocker we were waiting on was the wrong one.** Four benchmark suites sat in `BLOCKED`
+  for weeks behind "no /etc/subuid, so rootless podman cannot be built", and an administrator request to
+  AMD was the plan. The cluster has been running every engine image under Apptainer the whole time. The
+  lesson is not about containers: **a blocker written once stops being re-read**, and this one named a
+  tool rather than a capability. "One container per task" is the requirement; podman was an implementation
+  of it that we had quietly promoted to a dependency. The reasons in `BLOCKED` now name what is missing
+  (SIF conversion before the allocation, an adapter for harnesses that drive a Docker daemon) and the unit
+  test fails if subuid or podman is cited again.
+
+  **Correction, same day, and the more useful half.** I wrote the above after reading the `BLOCKED` strings
+  and not ADR-034 itself. The ADR had already considered Apptainer and rejected it for a *second* reason:
+  a swapped runtime "would produce numbers that no longer compare with the leaderboards those benchmarks
+  exist for". That reason is sound and survives. So the lesson is not only "a blocker stops being re-read" -
+  it is that **a summary of a decision loses the strongest objection first**, because the weak reason
+  (no subuid) is concrete and the strong one (comparability) is conditional. ADR-035 answers the real
+  objection: same image by digest, unsupported tasks named rather than scored zero, and
+  `tasks_executable / tasks_total` carried next to any score.
+
+- **2026-12-12, the fix that would have broken the honesty rule.** AA-LCR self-judges by default and is
+  labelled not comparable. The obvious improvement - serve a judge model locally - would have flipped
+  `comparable` to true and blanked the caveat, because the code read "a judge was supplied" as "the
+  published judge". A local 8B judge would then have published an AA-LCR score. The general shape:
+  **a caveat conditioned on the mechanism rather than on the claim disappears exactly when someone
+  improves the mechanism.** `judge_label()` now ties comparability to *which* model judged, and the result
+  records it. The reproducing test came first and fails on the old code.
+
+- **2026-12-12, 16-bit is a capacity answer, not a schedule.** 120B at BF16 is ~223 GiB of weights against
+  a 144 GiB MI350P. It does not fit, and spreading it over both cards would compare a two-GPU run with
+  one-GPU runs - a different measurement wearing the same label. The precision ladder on this hardware is
+  **8-bit against 4-bit**. FP8 is ~112 GiB, leaving roughly 32 GiB for KV cache, which has to be checked
+  before `BENCH_CTX=131072` is trusted rather than assumed.
+
+- **2026-12-12, a module name is a silent dependency.** `module load apptainer/1.2.5` worked on one FAE
+  cluster and is wrong on this one, where the tool owns a modulepath and is loaded as `module use
+  /home/modules/tools/apptainer/` then `module load 1.2.5`. Under `2>/dev/null` the wrong name fails
+  quietly; the first symptom is `apptainer: command not found` from a job script, after the queue wait,
+  with no mention of modules. Both forms are now tried everywhere through one shared `$APPTAINER_LOAD`.
+  The guard matters as much as the fallback: the launcher runs under `set -eEuo pipefail`, so a bare
+  `[ -d dir ] && module use dir` exits the launcher on precisely the clusters the fallback is for.
+
+- **2026-12-12, judging is a phase, not a second server.** The obvious way to stop AA-LCR self-judging is
+  to serve a judge beside the model under test. It does not fit: one MI350P is already holding ~124 GiB,
+  and the serving path allows one server per node by design (B-1a, written after a second run removed the
+  first one’s server). Splitting generate from judge costs one file on disk and buys three things -
+  one GPU under load at a time, a judge that cannot be confused with the model under test, and a re-judge
+  that never repeats the ~2 h of generation. The generate phase deliberately returns **no** `scores` key:
+  an empty score and a zero render the same way downstream, which is the mistake campaign 10777 made.
+
+- **2026-12-13, sysfs cannot see a network namespace.** The container selftest listed interfaces with
+  `ls /sys/class/net` and reported a network leak on job 11010: four host NICs visible inside a
+  container started with `--net --network none`. There was no leak. sysfs shows the interfaces of the
+  namespace that MOUNTED it, so a container inheriting the host's `/sys` lists the host's NICs from
+  inside a perfectly isolated netns. `/proc/net/dev` resolves per-netns on every read and showed `lo`
+  alone. Proven directly: `unshare --user --map-root-user --net` gives `SYS=enp200s0f0 ... lo` and
+  `PROCDEV=lo` in the same shell. Two consequences worth more than the fix. First, I deleted the
+  `no_default_route` check for "passing on a leaking container" - it read `/proc`, so it was the one
+  check in the pair that was measuring the real thing, and I removed the correct check and kept the
+  broken one. Second, "the sandbox is broken" and "my instrument is broken" produce the same log line;
+  the only way to tell them apart is to test the instrument against a case whose answer is already
+  known, which is what the `unshare` one-liner was.
+
+- **2026-12-12, a check that crashes is a check that passes.** `test_bench_sandbox.sh` asserted that
+  `bench/sandbox.py` imports nothing outside the standard library. It did so with
+  `sys.stdlib_module_names`, which arrived in Python 3.10; the cluster runs 3.9, so the check raised
+  `AttributeError` on every cluster run - and the traceback went to `2>/dev/null`, leaving empty stdout,
+  which compared equal to "no third-party imports". The assertion had never once run there. This is
+  exactly the defect `bench/sandbox.py`'s own selftest was rewritten to avoid ("four checks reported pass
+  having executed nothing"), reappearing one level up, in the tests that guard it. Two rules fall out.
+  **Never discard a checker's stderr** - a tool that cannot run must fail the assertion, not satisfy it.
+  And **a predicate must assert something positive that was produced**, not the absence of a marker,
+  because absence is also what nothing looks like. The replacement, `tests/unit/stdlib_only.py`, was then
+  wrong a second way worth keeping: it resolved each import and accepted anything under the interpreter's
+  stdlib path, but `site-packages` lives **inside** that path on both platforms
+  (`.../Lib/site-packages`, `/usr/lib64/python3.9/site-packages`), so it called a file importing numpy
+  clean. A verification that has never been shown to fail has not been verified; it was pointed at a
+  numpy import on both hosts before being believed.
+
+- **2026-12-12, the login node cannot run what it builds.** Apptainer there is not setuid and the node has
+  no `squashfuse`, so there is no way to mount a SIF's squashfs: `apptainer build` succeeds and
+  `apptainer exec` fails with `while mounting image /proc/self/fd/5: squashfuse not found`, a message that
+  names an internal file descriptor and sends the reader to the image. B-7 already knew this - the
+  `versions` probe is queued on a compute node for exactly this reason - but the knowledge lived inside
+  one function, so it had to be rediscovered before ADR-035 could be built. **A constraint recorded only
+  as a workaround gets rediscovered**; it is now a translated error (`explain_apptainer`) and a line in
+  ADR-035's consequences. It also decides the shape of the work: convert on the login node, execute in the
+  allocation - and the escape hatch, if a compute node ever says the same, is `--format sandbox`, an
+  extracted directory that needs no squashfs.
+
+- **2026-12-12, a subset score needs a different name, not a footnote.** ADR-034 rejected an Apptainer
+  substitute because a swapped runtime "would produce numbers that no longer compare with the leaderboards
+  those benchmarks exist for". Isolation turned out to be the easy half of answering that; the arithmetic
+  is the half that gets lied about. If 61 of 80 tasks can run, a `comparable: false` flag beside a key
+  still called `resolve_rate` will be dropped by the first table that renders it. So the key itself
+  changes - `resolve_rate_subset` - and a reader who compares the wrong pair has to do it on purpose. The
+  same move as `judge_label` (comparability is a claim about *which* judge) and as the floor warning. And
+  the task that could not run is `unsupported` with a reason, never `passed: false`: the constructor
+  raises on that combination, because scoring it zero blames the model for a property of our cluster.

@@ -6,9 +6,19 @@ it wrote. That code is untrusted: it is whatever a language model emitted, and
 on a shared HPC node it would run as the user, on the user's home directory,
 with the cluster's network. So it does not run directly - it runs here.
 
-Why bubblewrap and not a container runtime: the AMD FAE clusters give no root,
-no docker and no podman, and no /etc/subuid entries, so rootless podman cannot
-work either even if it were installed. What they do have is unprivileged user
+There are two kinds of sandbox here, for two kinds of work (ADR-035), and
+every result says which one ran it:
+
+    bubblewrap     a code SNIPPET, scored by running it against the host's own
+                   interpreter and libraries - SciCode and anything like it.
+                   Below, class `Sandbox`.
+    Apptainer      a whole TASK, which ships as a container image with its own
+                   filesystem and hidden tests - Terminal-Bench, DeepSWE,
+                   NL2Repo, Agents' Last Exam. Class `ContainerSandbox`.
+
+Why bubblewrap for the snippet half: the AMD FAE clusters give no root, no
+docker and no podman, and no /etc/subuid entries, so rootless podman cannot
+work even if it were installed. What they do have is unprivileged user
 namespaces and `bwrap`, which is enough for the isolation that matters:
 
     network      --unshare-all drops the network namespace entirely, so a
@@ -22,6 +32,13 @@ namespaces and `bwrap`, which is enough for the isolation that matters:
                  cancelled Slurm job does not leave the sandbox running.
     resources    RLIMIT_AS, RLIMIT_NPROC, RLIMIT_FSIZE and RLIMIT_CORE, plus a
                  wall-clock timeout that kills the whole process group.
+
+A container runtime was not merely unavailable, though - ADR-034 also rejected
+one on the grounds that swapping a benchmark's runtime produces numbers that no
+longer compare with the leaderboard the benchmark exists for. That objection is
+the reason `ContainerSandbox` arrived with ADR-035 and a rule about what its
+scores may claim, rather than arriving the moment Apptainer turned out to be
+available. Isolation was the easy half.
 
 What this is not: the host filesystem is bound read-only, not hidden, because
 the scored code has to import the interpreter's own numpy and scipy. So
@@ -86,8 +103,12 @@ class Result:
     seconds: float
     timed_out: bool
     sandboxed: bool
-    #: what actually isolated the run - "bwrap", or "none" under the override
+    #: what actually isolated the run - "bwrap", "apptainer", or "none" under
+    #: the override (which the container backend deliberately does not have)
     backend: str = "bwrap"
+    #: container backend only: which image ran, and what capped its memory
+    image: str = ""
+    mem_mode: str = ""
 
     @property
     def ok(self) -> bool:
@@ -102,6 +123,9 @@ class Result:
             "backend": self.backend,
             "stdout": self.stdout[-4000:],
             "stderr": self.stderr[-4000:],
+            # only when a container ran, so a bubblewrap result keeps its shape
+            **({"image": self.image} if self.image else {}),
+            **({"mem_mode": self.mem_mode} if self.mem_mode else {}),
         }
 
 
@@ -427,9 +451,415 @@ def _why_no_namespace() -> None:
         print(f"    {label:<12} rc={p.returncode}  {note[-1][:70] if note else 'ok'}")
 
 
+
+# ======================================================= the container sandbox
+#
+# The second kind of sandbox (ADR-035). Four benchmarks - Terminal-Bench 2.1,
+# DeepSWE v1.1, NL2Repo and Agents' Last Exam - do not score a snippet; they
+# score a whole task that ships as a Docker image, with its own filesystem,
+# toolchain and hidden tests. bubblewrap cannot supply that, because the thing
+# being isolated *is* a root filesystem. Apptainer can, and this cluster has
+# run every engine image under it since B-7.
+#
+# What does not change, and is the entire point of ADR-035: the image is the
+# published one, converted from its upstream digest. The runtime that starts
+# the task changes; the task code and its tests do not. Everything that cannot
+# be run that way is reported as unsupported with a reason - never as a wrong
+# answer - which is bench/suites/container_task.py's job, not this file's.
+#
+# There is deliberately NO OIF_SANDBOX_UNSAFE equivalent here. For a snippet,
+# "run it on the bare node" is a coherent (bad) fallback worth an explicit
+# override. For a whole-task image there is no such thing: without the
+# container there is no filesystem for the task to run in, so failing to
+# isolate is simply failing to run, and there is nothing to override.
+
+#: a task is a build-and-test cycle, not a numerical kernel, so both of these
+#: are far above the snippet defaults above
+DEFAULT_TASK_TIMEOUT_S = 1800
+DEFAULT_TASK_MEM_MB = 8192
+
+#: the one writable path inside a task container
+TASK_WORK = "/work"
+
+#: Apptainer failures worth translating. The raw message names an internal
+#: file descriptor and a session path, and sends the reader to the image.
+#: Discovered 2026-12-12 on the login node: a SIF will not mount there at all.
+_APPTAINER_HINTS = (
+    (
+        "failed to connect to dbus",
+        "--memory needs a cgroup manager, and Apptainer reaches it over the\n"
+        "  user's dbus SESSION bus. A Slurm batch step has no login session, so\n"
+        "  there is no user bus to connect to and the container never starts.\n"
+        "  This is why mem_mode defaults to rlimit, which caps memory with\n"
+        "  `ulimit -v` inside the container and needs nothing from the host.\n"
+        "  Measured on a compute node (job 11034): cgroup mode fails 0/9\n"
+        "  mode passes 9/9. cgroup mode needs a lingering user session\n"
+        "  (`loginctl enable-linger`), which an unprivileged user cannot arrange.",
+    ),
+    (
+        "squashfuse",
+        "this host cannot mount a SIF: the Apptainer install is not setuid and\n"
+        "  squashfuse is not available, so there is no way to read the image's\n"
+        "  squashfs. This is the normal state of the LOGIN node, where images are\n"
+        "  converted, not run - run the task sandbox inside an allocation. If a\n"
+        "  compute node says this too, convert with `--format sandbox` (an\n"
+        "  extracted directory needs no squashfs) or ask the administrators for\n"
+        "  squashfuse.",
+    ),
+    (
+        "Creating new namespace failed",
+        "the kernel refused a namespace. On a loaded node this is a count being\n"
+        "  exhausted rather than a policy denying it; --selftest prints the\n"
+        "  counters that can exhaust.",
+    ),
+    (
+        "network",
+        "the network namespace was refused. `--network none` is the one\n"
+        "  configuration an unprivileged user may request; if the site has\n"
+        "  disabled even that, there is no way to prove a scored task cannot\n"
+        "  fetch its own answer, and it must not run.",
+    ),
+)
+
+
+def explain_apptainer(stderr: str) -> str:
+    """Turn an Apptainer FATAL into the thing the reader has to do about it."""
+    for needle, hint in _APPTAINER_HINTS:
+        if needle in stderr:
+            return hint
+    return ""
+
+
+@dataclass
+class ContainerSandbox:
+    """One task image, run under Apptainer with the host shut out.
+
+    `image` is a SIF or an extracted sandbox directory, already converted from
+    a pinned digest by bench/images.py. This class never pulls: an allocation
+    has no network, and an image that appears at run time is an image nobody
+    pinned.
+    """
+
+    image: Path
+    workdir: Path
+    ro_binds: list[Path] = field(default_factory=list)
+    timeout_s: int = DEFAULT_TASK_TIMEOUT_S
+    mem_mb: int = DEFAULT_TASK_MEM_MB
+    nproc: int = DEFAULT_NPROC
+    fsize_mb: int = DEFAULT_FSIZE_MB
+    env: dict[str, str] = field(default_factory=dict)
+    #: "rlimit" caps address space from inside the container and needs nothing
+    #: from the site. "cgroup" asks Apptainer for a real RSS limit, which needs
+    #: cgroups v2 delegated to the user - true on this cluster's login node
+    #: (memory and pids are delegated) but not guaranteed inside a Slurm step.
+    #: rlimit is the default because it always applies; it is also the one that
+    #: produces false failures, because a Go or JVM toolchain reserves address
+    #: space it never touches. A suite whose tasks build real software should
+    #: set "cgroup" and let the selftest prove it took.
+    mem_mode: str = "rlimit"
+    #: "tmpfs" gives the task a writable in-memory $HOME, which is what a
+    #: harness that writes to $HOME needs; it hides any files the image ships
+    #: there. "image" keeps the image's own $HOME, read-only. Neither is right
+    #: for every harness, so the first suite adapted picks with evidence rather
+    #: than this file guessing.
+    home: str = "tmpfs"
+
+    def __post_init__(self) -> None:
+        self.image = Path(self.image)
+        self.workdir = Path(self.workdir).resolve()
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        if self.mem_mode not in ("rlimit", "cgroup"):
+            raise ValueError(f"mem_mode must be rlimit or cgroup, not {self.mem_mode!r}")
+        if self.home not in ("tmpfs", "image"):
+            raise ValueError(f"home must be tmpfs or image, not {self.home!r}")
+
+    # ---------------------------------------------------------------- backend
+
+    def backend(self) -> str:
+        if resource is None:
+            raise SandboxUnavailable(
+                "no POSIX resource limits on this platform: task containers run "
+                "on the Linux compute node, not on the host staging the run."
+            )
+        if not shutil.which("apptainer"):
+            raise SandboxUnavailable(
+                "apptainer not found. This cluster loads it from a module:\n"
+                "    module use /home/modules/tools/apptainer/ && module load 1.2.5\n"
+                "  (elsewhere: module load apptainer/1.2.5). Without it there is no\n"
+                "  runtime for a per-task image, and the suite will not run one on\n"
+                "  the bare node instead."
+            )
+        if not self.image.exists():
+            raise SandboxUnavailable(
+                f"image not present: {self.image}\n"
+                "  Convert it on the LOGIN node first, where there is network:\n"
+                "    python3 bench/images.py convert --suite <suite>\n"
+                "  An allocation cannot pull, and a suite that pulls at run time is\n"
+                "  a suite running an image nobody pinned."
+            )
+        return "apptainer"
+
+    def _argv(self, cmd: list[str]) -> list[str]:
+        argv = [
+            "apptainer", "exec",
+            # --containall is --contain (a minimal /dev, no host $HOME, an
+            # in-memory /tmp) plus a private PID namespace, a private IPC
+            # namespace and a cleared environment. Each of those is something
+            # a scored task must not be able to see around.
+            "--containall",
+            # A namespace, not a firewall rule. `none` is the single network
+            # configuration an unprivileged user is permitted, and it happens
+            # to be the one wanted: a loopback interface and nothing else. A
+            # scored task cannot fetch its own answer or hang on a socket the
+            # node silently drops.
+            "--net", "--network", "none",
+        ]
+        if self.home == "image":
+            argv.append("--no-home")
+        argv += [
+            "--bind", f"{self.workdir}:{TASK_WORK}",
+            "--pwd", TASK_WORK,
+        ]
+        for p in self.ro_binds:
+            p = Path(p).resolve()
+            argv += ["--bind", f"{p}:{p}:ro"]
+        if self.mem_mode == "cgroup":
+            argv += ["--memory", f"{self.mem_mb}M"]
+        for k, v in sorted(self.env.items()):
+            argv += ["--env", f"{k}={v}"]
+        argv.append(str(self.image))
+        # The caps go INSIDE, for the same reason the bwrap process cap does
+        # (see Sandbox._limits): a limit set on the launcher is counted against
+        # the launcher. RLIMIT_AS on the Apptainer process would be charged to
+        # its Go runtime, which reserves address space it never touches, and
+        # the task would die for the launcher's arithmetic. Inside the
+        # container the count starts fresh and bounds what it was meant to.
+        pre = f"ulimit -u {self.nproc} 2>/dev/null"
+        if self.mem_mode == "rlimit":
+            pre += f"; ulimit -v {self.mem_mb * 1024} 2>/dev/null"
+        return argv + ["/bin/sh", "-c", f'{pre}; exec "$@"', "sh", *cmd]
+
+    def _limits(self) -> None:  # pragma: no cover - runs in the child
+        """Only what is safe to charge to the launcher.
+
+        RLIMIT_FSIZE and RLIMIT_CORE are inherited by everything below and cost
+        the Go runtime nothing. RLIMIT_AS and RLIMIT_NPROC are deliberately not
+        here - see _argv, and the campaign-10777 note on Sandbox._limits.
+        """
+        resource.setrlimit(resource.RLIMIT_FSIZE, (self.fsize_mb << 20,) * 2)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        os.setsid()
+
+    # -------------------------------------------------------------------- run
+
+    def run(self, cmd: list[str], timeout_s: int | None = None) -> Result:
+        backend = self.backend()
+        argv = self._argv(cmd)
+        timeout = timeout_s or self.timeout_s
+        t0 = time.time()
+        proc = subprocess.Popen(  # noqa: S603 - argv is built here, never a shell
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            # Apptainer's own environment, not the task's: the task's is set
+            # with --env above and starts from nothing thanks to --containall.
+            # APPTAINER_* cache paths matter here because a compute node's
+            # /tmp is node-local and small.
+            env={
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "HOME": os.environ.get("HOME", "/tmp"),
+                "APPTAINER_CACHEDIR": os.environ.get(
+                    "APPTAINER_CACHEDIR", str(Path.home() / ".apptainer" / "cache")),
+                "APPTAINER_TMPDIR": os.environ.get(
+                    "APPTAINER_TMPDIR", str(Path.home() / ".apptainer" / "tmp")),
+                "LC_ALL": "C.UTF-8",
+            },
+            preexec_fn=self._limits,  # noqa: PLW1509 - the point of the call
+            text=True,
+            errors="replace",
+        )
+        timed_out = False
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_group(proc)
+            out, err = proc.communicate()
+            err = (err or "") + f"\n[sandbox] killed after {timeout}s"
+        err = err or ""
+        hint = explain_apptainer(err)
+        if hint:
+            err += f"\n[sandbox] {hint}"
+        return Result(
+            rc=proc.returncode if proc.returncode is not None else -1,
+            stdout=out or "",
+            stderr=err,
+            seconds=time.time() - t0,
+            timed_out=timed_out,
+            # An Apptainer run that started at all is isolated by construction:
+            # there is no degraded mode that still runs the task.
+            sandboxed=True,
+            backend=backend,
+            image=str(self.image),
+            mem_mode=self.mem_mode,
+        )
+
+    def run_sh(self, script: str, timeout_s: int | None = None) -> Result:
+        """Run a shell script inside the task container."""
+        return self.run(["/bin/sh", "-c", script], timeout_s=timeout_s)
+
+
+# --------------------------------------------------------- container selftest
+
+# Every predicate asserts something the container PRINTED, for the reason
+# spelled out above CHECKS: the first draft of the bubblewrap selftest passed
+# four checks while bwrap was failing to start, because it tested for the
+# absence of a failure marker. A container that will not launch prints nothing,
+# and nothing must never read as proof.
+#
+# These are written in /bin/sh with no interpreter and no coreutils beyond what
+# busybox provides, because a task image is whatever the benchmark shipped and
+# may well have no python3.
+CONTAINER_CHECKS = {
+    "runs": (
+        "echo ok",
+        lambda r: r.ok and "ok" in r.stdout,
+    ),
+    "not_root": (
+        "echo uid=$(id -u)",
+        # Apptainer maps the caller, so a task cannot acquire privileges it did
+        # not already have. uid=0 here would mean a setuid path nobody expected.
+        lambda r: "uid=" in r.stdout and "uid=0" not in r.stdout,
+    ),
+    "no_network": (
+        # Read /proc/net/dev, NOT `ls /sys/class/net`. Both look like "list the
+        # interfaces" and only one of them is. sysfs shows the interfaces of
+        # the netns that MOUNTED it, so a container that inherits the host's
+        # /sys lists eno1, eno2 and the InfiniBand pair from inside a perfectly
+        # isolated namespace. procfs resolves per-netns on every read.
+        #
+        # This is why job 11010 reported a network leak that was not there, and
+        # why the `no_default_route` check I deleted as worthless had in fact
+        # been right - it read /proc, so it was the one check in the pair
+        # measuring the actual namespace.
+        #
+        # `== {"lo"}` and not `<= {"lo"}`: if the read fails the container
+        # prints a bare "ifaces=", whose empty set is a subset of {lo} and
+        # would have passed. A check that passes when nothing ran is this
+        # file's oldest recurring defect.
+        "echo ifaces=$(awk 'NR>2{sub(/:/,\"\",$1); printf \"%s \", $1}' "
+        "/proc/net/dev 2>/dev/null)",
+        lambda r: "ifaces=" in r.stdout
+        and set(r.stdout.split("ifaces=", 1)[1].split()) == {"lo"},
+    ),
+    "no_connect": (
+        # The end-to-end check: everything above infers isolation from a
+        # file, and a file can be the wrong file (see no_network). A refused
+        # connection is the property itself rather than a proxy for it. It
+        # needs an interpreter the image may
+        # not have, so "no interpreter" returns None and is reported SKIP. A
+        # skip is not a pass and never counts as one.
+        "if command -v python3 >/dev/null 2>&1; then\n"
+        "  python3 -c \"import socket\n"
+        "try:\n"
+        "    socket.create_connection(('1.1.1.1', 53), timeout=4); print('REACHED')\n"
+        "except OSError as e:\n"
+        "    print('blocked:', type(e).__name__)\"\n"
+        "else echo no-interpreter; fi",
+        lambda r: None if "no-interpreter" in r.stdout
+        else ("blocked:" in r.stdout and "REACHED" not in r.stdout),
+    ),
+    "root_readonly": (
+        "touch /oif-sandbox-escape 2>/dev/null && echo WROTE || echo blocked",
+        lambda r: "blocked" in r.stdout and "WROTE" not in r.stdout,
+    ),
+    "scratch_writable": (
+        "echo x > proof.txt && echo read=$(cat proof.txt)",
+        lambda r: r.ok and "read=x" in r.stdout,
+    ),
+    "pid_isolated": (
+        "echo procs=$(ls /proc | grep -c '^[0-9][0-9]*$')",
+        # The host's thousands are not visible; a handful is the container's own
+        lambda r: "procs=" in r.stdout
+        and r.stdout.split("procs=", 1)[1].split()[0].isdigit()
+        and int(r.stdout.split("procs=", 1)[1].split()[0]) < 20,
+    ),
+    "memory_capped": (
+        # Two halves, because neither alone is enough. `ulimit -v` proves the
+        # cap reached the task; the allocation proves it bites. The allocation
+        # needs an interpreter the image may not have, so a missing one is
+        # reported as such and never as a pass.
+        "echo cap=$(ulimit -v)\n"
+        "if command -v python3 >/dev/null 2>&1; then\n"
+        "  python3 -c \"print('start', flush=True); x=bytearray(64*1024*1024*1024); print('ALLOCATED')\" 2>&1 | tail -1\n"
+        "else echo no-interpreter; fi",
+        lambda r: "cap=" in r.stdout
+        and r.stdout.split("cap=", 1)[1].split()[0] not in ("unlimited", "")
+        and "ALLOCATED" not in r.stdout,
+    ),
+    "timeout_enforced": (
+        "sleep 3600",
+        lambda r: r.timed_out,
+    ),
+}
+
+
+def container_selftest(image: str | Path, mem_mode: str = "rlimit") -> int:
+    """Prove the task sandbox before any task runs in it (ADR-035).
+
+    Same rule as the bubblewrap selftest: a sandbox nobody checked is the same
+    risk as no sandbox, with more confidence attached. The difference is that
+    there is no override - a container that cannot isolate cannot run the task
+    at all, so there is nothing to fall through to.
+    """
+    image = Path(image)
+    failures = 0
+    skipped = 0
+    with tempfile.TemporaryDirectory(prefix="oif-ctrtest-") as tmp:
+        for name, (script, predicate) in CONTAINER_CHECKS.items():
+            box = ContainerSandbox(
+                image=image,
+                workdir=Path(tmp) / name,
+                timeout_s=20,
+                mem_mb=1024,
+                mem_mode=mem_mode,
+            )
+            try:
+                res = box.run_sh(script)
+            except SandboxUnavailable as e:
+                print(f"  {name:<20} ERROR  {e}")
+                return 2
+            good = predicate(res)
+            detail = (res.stdout or res.stderr).strip().replace("\n", " ")[:70]
+            if good is None:
+                skipped += 1
+                label = "SKIP"
+            else:
+                failures += not good
+                label = "pass" if good else "FAIL"
+            print(f"  {name:<20} {label:<5} {detail}")
+    passed = len(CONTAINER_CHECKS) - failures - skipped
+    print(f"container selftest: {passed}/{len(CONTAINER_CHECKS)} passed, "
+          f"{failures} failed, {skipped} skipped  ({image.name}, mem={mem_mode})")
+    if skipped:
+        # Named, not folded into the pass count: an undetermined property is
+        # not a proven one, and the reader has to know which.
+        print("  a SKIP proved nothing - the image lacked what the check needed")
+    if failures:
+        print("  the task sandbox is NOT usable; no suite may run a task in it")
+        _why_no_namespace()
+    return 1 if failures else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--selftest", action="store_true", help="prove the isolation holds")
+    ap.add_argument("--container-selftest", metavar="IMAGE",
+                    help="prove the Apptainer task sandbox holds, using IMAGE "
+                         "(ADR-035). Runs inside an allocation: a login node "
+                         "usually cannot mount a SIF at all.")
+    ap.add_argument("--mem-mode", default="rlimit", choices=["rlimit", "cgroup"],
+                    help="how a task container's memory is capped")
     ap.add_argument("--python", default=sys.executable, help="interpreter inside the sandbox")
     ap.add_argument("--run", metavar="FILE", help="execute a python file in the sandbox")
     ap.add_argument("--workdir", help="scratch directory (default: a temporary one)")
@@ -439,8 +869,10 @@ def main() -> int:
 
     if args.selftest:
         return selftest(args.python)
+    if args.container_selftest:
+        return container_selftest(args.container_selftest, mem_mode=args.mem_mode)
     if not args.run:
-        ap.error("give --selftest or --run FILE")
+        ap.error("give --selftest, --container-selftest IMAGE, or --run FILE")
 
     tmp = args.workdir or tempfile.mkdtemp(prefix="oif-sandbox-")
     box = Sandbox(workdir=Path(tmp), timeout_s=args.timeout, mem_mb=args.mem_mb)

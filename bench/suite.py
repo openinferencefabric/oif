@@ -38,11 +38,17 @@ SUITES = {
 
 # Named here so `--list` tells the whole truth rather than only the runnable
 # part of it. Reasons, not a shrug.
+# The route for the four container suites is Apptainer, not rootless podman:
+# the cluster already runs every engine image that way, so waiting on
+# /etc/subuid ranges was waiting for the wrong thing. What is still missing is
+# per-suite work, so they stay listed here with what each one needs rather than
+# being promoted to SUITES before they can run.
 BLOCKED = {
-    "terminal-bench-2.1": "one Docker image per task (Harbor harness); no docker/podman and no /etc/subuid on this cluster",
-    "deepswe-1.1": "per-instance Docker images with hidden tests; same blocker",
-    "nl2repo": "whole-repository generation scored in a container; same blocker",
-    "agents-last-exam": "78 of 122 tasks are Docker; 14 need an LLM judge; same blocker",
+    "terminal-bench-2.1": "one Docker image per task (Harbor harness); needs SIF conversion on the login node "
+                          "(an allocation has no network) and an adapter, because Harbor drives a Docker daemon",
+    "deepswe-1.1": "per-instance Docker images with hidden tests; same two pieces",
+    "nl2repo": "whole-repository generation scored in a container; same two pieces",
+    "agents-last-exam": "78 of 122 tasks are containers and 14 need an LLM judge; same two pieces, plus a judge",
     "automationbench": "drives live third-party SaaS APIs; an allocation with no network cannot reach them",
 }
 
@@ -61,6 +67,9 @@ def main() -> int:
     ap.add_argument("--python", default="", help="interpreter for sandboxed code")
     ap.add_argument("--timeout", type=int, default=300, help="per sandboxed execution")
     ap.add_argument("--mem-mb", type=int, default=8192, help="per sandboxed execution")
+    ap.add_argument("--phase", default="both", choices=["both", "generate", "judge"],
+                    help="AA-LCR: generate answers, judge stored answers, or both in one pass. "
+                         "The split exists so the judge can have the GPU the engine just released")
     ap.add_argument("--judge-url", default="", help="AA-LCR: a separate judge endpoint")
     ap.add_argument("--judge-model", default="", help="AA-LCR: model on the judge endpoint")
     ap.add_argument("--stack", default="vllm", help="recorded alongside the score")
@@ -102,6 +111,7 @@ def main() -> int:
         "max_tokens": args.max_tokens,
         "timeout_s": args.timeout,
         "mem_mb": args.mem_mb,
+        "phase": args.phase,
     }
     if args.python:
         kw["python"] = args.python
@@ -142,6 +152,19 @@ def main() -> int:
                "generations": gens, "errors": errors, "error": reason}
         (out_dir / "results.jsonl").open("a", encoding="utf-8").write(json.dumps(row) + "\n")
         return 1
+
+    # A phase that only stored answers has not scored anything. Writing it to
+    # results.jsonl would put a row with no score next to rows that have one,
+    # and every table downstream renders a missing score the same way it
+    # renders a bad one. The work is recorded beside the answers instead.
+    if result.get("deferred"):
+        print(f"   {args.suite}: {result.get('note', 'deferred')}")
+        (out_dir / f"{args.suite}-deferred.json").open("w", encoding="utf-8").write(
+            json.dumps({"model": args.model, "stack": args.stack,
+                        "seconds": round(time.time() - t0, 1),
+                        "calls": endpoint.calls, "call_failures": endpoint.failures,
+                        **result}, indent=2) + "\n")
+        return 0
 
     row = {"type": "quality", "model": args.model, "stack": args.stack, "rc": 0,
            "seconds": round(time.time() - t0, 1),

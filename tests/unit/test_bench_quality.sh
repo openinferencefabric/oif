@@ -135,4 +135,32 @@ grep -q "probe(s) failed" "$R/report.html" || fail "a failed probe must be calle
 # a benchmark that could not run must not read as a score of zero
 grep -q "HF_TOKEN" "$R/report.html" || fail "an unscored benchmark must carry its reason"
 
+# ------------------------------------------- AA-LCR local judge, second phase
+# The judge is a different model and cannot share the card with a 120B engine,
+# so it runs after stop_server, on the GPU the engine just released. Four
+# things have to be true or the split quietly becomes something else.
+B=$ROOT/bench/oif-bench.sh
+
+ok_ bash -n "$B"
+
+# the judge phase is ordered AFTER the engine is stopped, never beside it
+gen_line=$(grep -n 'qphase=(--phase generate)' "$B" | head -1 | cut -d: -f1)
+stop_line=$(grep -n '^      stop_server$' "$B" | head -1 | cut -d: -f1)
+judge_line=$(grep -n 'judge \$BENCH_JUDGE_LOCAL (second phase' "$B" | head -1 | cut -d: -f1)
+[ -n "$gen_line" ] && [ -n "$stop_line" ] && [ -n "$judge_line" ] \
+  && pass || fail "the generate/stop/judge sequence must exist: $gen_line/$stop_line/$judge_line"
+[ "${judge_line:-0}" -gt "${stop_line:-0}" ] \
+  && pass || fail "the judge must start after stop_server, not beside the engine"
+
+# the judge must not inherit the engine flags: a reasoning parser is named for
+# one checkpoint and is wrong for any other model, judge included
+grep -q 'BENCH_JUDGE_VLLM_ARGS' "$B" \
+  && pass || fail "the judge needs its own engine flags"
+grep -q '_saved_args=\$VLLM_ARGS' "$B" \
+  && pass || fail "the model under test's flags must be restored after the judge"
+
+# a judge that fails to start must leave the answers re-judgeable, not lose them
+grep -q 're-judge without regenerating' "$B" \
+  && pass || fail "a failed judge must say the answers survive"
+
 finish

@@ -449,9 +449,21 @@ start_server() {  # stack model
   # what SGLANG_USE_AITER=0 did unconditionally before.
   aiter=(-e "VLLM_ROCM_USE_AITER=$AITER" -e "SGLANG_USE_AITER=$AITER")
   [ "$s" = vllm-rs ] && aiter+=(-e VLLM_USE_RUST_FRONTEND=1)
+  # Declared engine-env overrides, as BENCH_ENGINE_ENV="K=V K=V". These exist
+  # for kernel flags that a specific checkpoint forces - MI350P's AITER FP8 MoE
+  # kernel refuses a model whose MLP is not act_and_mul, and the way past it is
+  # VLLM_ROCM_USE_AITER_MOE=0. Such a flag is a CONFOUND between campaigns, so
+  # it is named on the command line and echoed into the log rather than edited
+  # in here, where the next reader would compare two numbers and never see it.
+  _eng_env=()
+  for _kv in ${BENCH_ENGINE_ENV:-}; do
+    aiter+=(-e "$_kv"); _eng_env+=(--env "$_kv")
+  done
+  [ ${#_eng_env[@]} -gt 0 ] && say "engine env overrides: ${BENCH_ENGINE_ENV}" || true
   if [ "$CT_KIND" = apptainer ]; then
     sif=$(ensure_sif "$img") || return 1
     aflags=("${APP_FLAGS[@]}" --env "VLLM_ROCM_USE_AITER=$AITER" --env "SGLANG_USE_AITER=$AITER")
+    [ ${#_eng_env[@]} -gt 0 ] && aflags+=("${_eng_env[@]}") || true
     [ "$s" = vllm-rs ] && aflags+=(--env VLLM_USE_RUST_FRONTEND=1)
     case $s in dynamo-*) aflags+=(--env DYN_DISCOVERY_BACKEND=file --env DYN_FILE_KV=/tmp/dynamo_kv
                                   --env DYN_REQUEST_PLANE=tcp --env DYN_SYSTEM_PORT=8081) ;; esac
@@ -620,8 +632,13 @@ if [ "$cmd" = quality ]; then
         sdir="$OUT/raw/suite/$tag/$stack/$suite"; mkdir -p "$sdir"
         # exported, not just set: a profile assigns a shell variable, and
         # bench/suites/common.py reads this one from os.environ in the child.
+        # With a judge of our own to serve, AA-LCR only generates here: the
+        # judge needs this card, and it cannot have it until the engine lets go.
+        qphase=()
+        [ "$suite" = aalcr ] && [ -n "${BENCH_JUDGE_LOCAL:-}" ] && qphase=(--phase generate)
         BENCH_SUITE_TIMEOUT_S="${BENCH_SUITE_TIMEOUT_S:-600}" \
         "$SUITE_PY" "$HERE/suite.py" "http://127.0.0.1:$PORT/v1" "$model" "$sdir" "$suite" \
+          "${qphase[@]}" \
           --data-dir "$QDATA" --limit "$QLIMIT" --stack "$stack" \
           --max-tokens "${BENCH_SUITE_MAX_TOKENS:-4096}" \
           --python "${BENCH_SANDBOX_PYTHON:-$SUITE_PY}" \
@@ -631,6 +648,38 @@ if [ "$cmd" = quality ]; then
         [ -f "$sdir/results.jsonl" ] && cat "$sdir/results.jsonl" >> "$OUT/results.jsonl"
       done
       stop_server
+
+      # ---- AA-LCR, second phase: the judge takes the card the engine just freed.
+      # One GPU under load at a time (ADR-009), and the answers are already on
+      # disk, so a re-judge never costs the ~2 h the generation did.
+      if [ -n "${BENCH_JUDGE_LOCAL:-}" ] && [[ " $QSUITES " == *" aalcr "* ]]; then
+        sdir="$OUT/raw/suite/$tag/$stack/aalcr"
+        if [ ! -f "$sdir/aalcr-answers.jsonl" ]; then
+          echo "   no stored answers; nothing for the judge to grade"
+        else
+          say "judge $BENCH_JUDGE_LOCAL (second phase, same GPU)"
+          # The engine flags belong to the model under test - a reasoning parser
+          # named for one checkpoint is wrong for any other - so the judge gets
+          # its own, and plain defaults when none are given.
+          _saved_args=$VLLM_ARGS
+          VLLM_ARGS="--max-model-len ${BENCH_JUDGE_CTX:-8192} --gpu-memory-utilization 0.90 --seed 0 ${BENCH_JUDGE_VLLM_ARGS:-}"
+          start_server vllm "$BENCH_JUDGE_LOCAL"
+          if jready=$(wait_ready "$BENCH_JUDGE_LOCAL"); then
+            echo "   judge ready in ${jready}s"
+            "$SUITE_PY" "$HERE/suite.py" "http://127.0.0.1:$PORT/v1" "$model" "$sdir" aalcr \
+              --data-dir "$QDATA" --limit "$QLIMIT" --stack "$stack" --phase judge \
+              --judge-url "http://127.0.0.1:$PORT/v1" --judge-model "$BENCH_JUDGE_LOCAL" \
+              2>&1 | tee -a "$sdir/console.txt" || true
+            [ -f "$sdir/results.jsonl" ] && cat "$sdir/results.jsonl" >> "$OUT/results.jsonl"
+          else
+            srv_logs > "$OUT/logs/judge-$tag-$stack.log" 2>&1
+            echo "   judge did not start: $OUT/logs/judge-$tag-$stack.log"
+            echo "   AA-LCR answers are stored ungraded in $sdir - re-judge without regenerating"
+          fi
+          stop_server
+          VLLM_ARGS=$_saved_args
+        fi
+      fi
     done
   done
   say "report"

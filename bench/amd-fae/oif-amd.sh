@@ -8,6 +8,7 @@
 #    ./oif-amd.sh setup                      stage the suite, pull the SIF
 #    ./oif-amd.sh refresh [repo:tag]         re-resolve a moving tag, pin the digest
 #    ./oif-amd.sh versions                   vllm/torch/transformers inside the image
+#    ./oif-amd.sh sandbox-test [image]       prove the task sandbox on a compute node (ADR-035)
 #    ./oif-amd.sh fetch <hf-repo>            download weights to the shared cache
 #    ./oif-amd.sh bench [profile] [stacks] [models]
 #    ./oif-amd.sh campaign <hf-repo> [bench-profile] [quality-profile]   all of it, one allocation
@@ -56,6 +57,14 @@ check_image_ref() {  # name value
 }
 VLLM_IMAGE=${VLLM_IMAGE:-${BENCH_VLLM_IMAGE:-}}
 APPTAINER_MOD=${APPTAINER_MOD:-apptainer/1.2.5}
+# Not every FAE cluster lays the module tree out the same way. Where the tool
+# owns a modulepath the module is named by bare version:
+#     module use /home/modules/tools/apptainer/ && module load 1.2.5
+# elsewhere it is apptainer/1.2.5 on the default path. Guessing wrong does not
+# fail here - it fails minutes into an allocation at `apptainer pull`, with
+# "command not found" and no mention of modules. So try both, every time.
+APPTAINER_MODPATH=${APPTAINER_MODPATH:-/home/modules/tools/apptainer/}
+APPTAINER_MOD_ALT=${APPTAINER_MOD_ALT:-1.2.5}
 # AIPerf needs python >=3.11,<3.14 and the server image is 3.14, so the load
 # generator uses a host interpreter instead of the one inside the image.
 PYTHON_MOD=${PYTHON_MOD:-python/3.12.13.rocm}
@@ -65,10 +74,25 @@ die()  { printf 'oif-amd: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'oif-amd: ! %s\n' "$*" >&2; }
 mods() { source /etc/profile.d/modules.sh 2>/dev/null || true; }
 
+# Shared by this script and by every job script it writes, so the login node and
+# the compute node resolve apptainer the same way.
+APPTAINER_LOAD="source /etc/profile.d/modules.sh 2>/dev/null || true
+[ -d \"$APPTAINER_MODPATH\" ] && module use \"$APPTAINER_MODPATH\" 2>/dev/null || true
+module load $APPTAINER_MOD 2>/dev/null || module load $APPTAINER_MOD_ALT 2>/dev/null || true"
+
+load_apptainer() {
+  mods
+  [ -d "$APPTAINER_MODPATH" ] && module use "$APPTAINER_MODPATH" 2>/dev/null || true
+  module load "$APPTAINER_MOD" 2>/dev/null && return 0
+  module load "$APPTAINER_MOD_ALT" 2>/dev/null && return 0
+  command -v apptainer >/dev/null 2>&1 && return 0
+  die "cannot load apptainer: tried '$APPTAINER_MOD' and '$APPTAINER_MOD_ALT' (modulepath $APPTAINER_MODPATH)"
+}
+
 # ---------------------------------------------------------------- setup
 cmd_setup() {
   mkdir -p "$ROOT"/{images,runs,serve,logs,hf}
-  mods; module load "$APPTAINER_MOD" 2>/dev/null || die "no $APPTAINER_MOD"
+  load_apptainer
 
   # versions.env pins the images oif bench uses. The repo's own file points at
   # gfx1100 (W7900) builds, which are wrong for Instinct, so the cluster keeps
@@ -134,7 +158,7 @@ digest_of() {                            # repo:tag -> sha256:...  (empty on fai
 
 cmd_refresh() {
   local ref=${1:-rocm/vllm:latest}
-  mods; module load "$APPTAINER_MOD" 2>/dev/null || die "no $APPTAINER_MOD"
+  load_apptainer
   mkdir -p "$ROOT/images"
 
   say "resolving $ref"
@@ -182,7 +206,7 @@ cmd_refresh() {
 # keep the output with the results: 'rocm/vllm:latest' names nothing a year
 # from now, and a benchmark without its stack versions is an anecdote.
 cmd_versions() {
-  mods; module load "$APPTAINER_MOD" 2>/dev/null || die "no $APPTAINER_MOD"
+  load_apptainer
   [ -n "$VLLM_IMAGE" ] || die "set BENCH_VLLM_IMAGE"
   local sif="$ROOT/images/$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif"
   [ -f "$sif" ] || die "no SIF for $VLLM_IMAGE - run refresh"
@@ -207,8 +231,42 @@ PROBE
   # it - which costs a TOTP code to rebuild.
   say "(login node cannot mount the SIF; queued on a compute node)"
   local j
-  j=$(sbatch --parsable -p "$PART" -N1 -t 10 --job-name=versions         -o "$ROOT/logs/versions-%j.txt"         --wrap "source /etc/profile.d/modules.sh; module load $APPTAINER_MOD; apptainer exec --cleanenv --bind $ROOT:$ROOT $sif python3 $probe")     || die "sbatch failed"
+  j=$(sbatch --parsable -p "$PART" -N1 -t 10 --job-name=versions         -o "$ROOT/logs/versions-%j.txt"         --wrap "$APPTAINER_LOAD; apptainer exec --cleanenv --bind $ROOT:$ROOT $sif python3 $probe")     || die "sbatch failed"
   say "job $j   result $ROOT/logs/versions-$j.txt"
+}
+
+# ------------------------------------------------------------ sandbox-test
+#
+# ADR-035 acceptance: prove the task sandbox on a compute node before any suite
+# runs a task in it. Same rule as the bubblewrap selftest - a sandbox nobody
+# checked is the same risk as no sandbox, with more confidence attached.
+#
+# It must be sbatch and never srun, and it must run on a compute node, for the
+# two reasons cmd_versions already gives: an interactive allocation takes the
+# relayed ssh session with it when it ends (a TOTP code to rebuild), and the
+# login node cannot mount a SIF at all.
+#
+# The image argument defaults to the engine SIF because that is the only image
+# converted so far, and it is a fair one to use: the selftest asserts
+# properties of the RUNTIME - no network, a read-only root, a writable scratch,
+# a wall-clock kill, a memory cap - not properties of the image. A task image
+# will have to pass the same checks before it scores anything.
+cmd_sandbox_test() {
+  load_apptainer
+  local sif=${1:-}
+  if [ -z "$sif" ]; then
+    [ -n "$VLLM_IMAGE" ] || die "give an image, or set BENCH_VLLM_IMAGE"
+    sif="$ROOT/images/$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif"
+  fi
+  [ -f "$sif" ] || [ -d "$sif" ] || die "no image at $sif - run refresh, or bench/images.py convert"
+  mkdir -p "$ROOT/logs"
+  local j
+  j=$(sbatch --parsable -p "$PART" -N1 -t 15 --job-name=sbxtest \
+        -o "$ROOT/logs/sandbox-test-%j.txt" \
+        --wrap "$APPTAINER_LOAD; cd $ROOT && python3 bench/sandbox.py --container-selftest $sif") \
+    || die "sbatch failed"
+  say "job $j   result $ROOT/logs/sandbox-test-$j.txt"
+  say "a FAIL here means no container suite may run; the log says which property"
 }
 
 # ---------------------------------------------------------------- fetch
@@ -237,8 +295,7 @@ cmd_bench() {
   cat > "$ROOT/.bench-job.sh" <<JOB
 #!/bin/bash
 set -u
-source /etc/profile.d/modules.sh 2>/dev/null || true
-module load $APPTAINER_MOD 2>/dev/null
+$APPTAINER_LOAD
 module load $PYTHON_MOD 2>/dev/null
 export BENCH_AIPERF_PYTHON=\$(command -v python3)
 export APPTAINER_CACHEDIR=\$HOME/.apptainer/cache
@@ -286,8 +343,7 @@ cmd_campaign() {
   cat > "$ROOT/.campaign-job.sh" <<JOB
 #!/bin/bash
 set -u
-source /etc/profile.d/modules.sh 2>/dev/null || true
-module load $APPTAINER_MOD 2>/dev/null
+$APPTAINER_LOAD
 module load $PYTHON_MOD 2>/dev/null
 export BENCH_AIPERF_PYTHON=\$(command -v python3)
 export APPTAINER_CACHEDIR=\$HOME/.apptainer/cache
@@ -296,11 +352,16 @@ export BENCH_SIF_DIR=$ROOT/images
 export HF_HOME_HOST=$ROOT/hf
 export BENCH_LOCK=$ROOT/oif-bench.lock
 export BENCH_VLLM_EXTRA_ARGS="\${BENCH_VLLM_EXTRA_ARGS:-$VLLM_EXTRA}"
+# Engine-env overrides are captured at SUBMIT time, not read from the compute
+# node's environment, so the job records the flags it actually ran with even
+# when it starts hours later in a different shell.
+export BENCH_ENGINE_ENV="${BENCH_ENGINE_ENV:-}"
 set -a; . $ROOT/versions.env; set +a
 BASE=$ROOT/runs/campaign-\$SLURM_JOB_ID
 mkdir -p "\$BASE" "\$HF_HOME_HOST"
 echo "node=\$(hostname)  model=$repo  bench=$bprof  quality=$qprof  out=\$BASE"
 echo "engine extra args: \$BENCH_VLLM_EXTRA_ARGS"
+echo "engine env overrides: \${BENCH_ENGINE_ENV:-(none)}"
 cd $ROOT/bench
 
 # 1. functionality and quality. First because a throughput number for a
@@ -324,11 +385,23 @@ echo "results: \$BASE"
 JOB
   chmod +x "$ROOT/.campaign-job.sh"
   local j
-  j=$(sbatch --parsable -p "$PART" -N1 -t "$MINUTES" --job-name="camp-$tag" \
+  _depend
+  j=$(sbatch --parsable -p "$PART" -N1 -t "$MINUTES" --job-name="camp-$tag" ${DEP[@]+"${DEP[@]}"} \
         -o "$ROOT/runs/campaign-%j.log" "$ROOT/.campaign-job.sh") || die "sbatch failed"
   echo "$j" > "$ROOT/last-job"
   say "campaign $j   log $ROOT/runs/campaign-$j.log   results $ROOT/runs/campaign-$j/"
   say "a shorter job backfills sooner: keep MINUTES no larger than the work needs"
+}
+
+# Optional Slurm dependency, as SBATCH_DEPEND="afterok:12345". Chaining matters
+# here because the expensive job should not start unless the cheap one proved
+# the engine boots: a 48h allocation is the wrong place to discover a kernel
+# flag is wrong. `${a[@]+"${a[@]}"}` and not `"${a[@]}"` - under `set -u` an
+# empty array expansion is an unbound variable on bash before 4.4, and this
+# launcher runs under `set -eEuo pipefail`.
+_depend() {
+  DEP=()
+  [ -n "${SBATCH_DEPEND:-}" ] && DEP=(--dependency="$SBATCH_DEPEND") || true
 }
 
 # ---------------------------------------------------------------- serve
@@ -340,11 +413,18 @@ cmd_serve() {
   local repo=${1:?usage: oif-amd.sh serve <hf-repo> [vllm args]}; shift || true
   mkdir -p "$ROOT/serve"
   local tp=${TP:-2} ctx=${CTX:-8192} port=${PORT:-8011}
+
+  # Extra engine env, given as VLLM_ENV="K=V K=V". Passed on the command line
+  # and echoed into the log rather than edited into this file, because a kernel
+  # flag that differs between two campaigns is a confound, and a confound that
+  # only exists in git history is invisible beside the numbers it moved.
+  local extra_env="" kv
+  for kv in ${VLLM_ENV:-}; do extra_env="$extra_env --env $kv"; done
+
   cat > "$ROOT/.serve-job.sh" <<JOB
 #!/bin/bash
 set -u
-source /etc/profile.d/modules.sh 2>/dev/null || true
-module load $APPTAINER_MOD 2>/dev/null
+$APPTAINER_LOAD
 SIF=$ROOT/images/\$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif
 RUN=$ROOT/serve/\$SLURM_JOB_ID
 mkdir -p "\$RUN/tmp"
@@ -353,6 +433,7 @@ export HF_HOME=$ROOT/hf
 echo "node   : \$(hostname)"
 echo "model  : $repo"
 echo "tp     : $tp   ctx: $ctx   port: $port"
+echo "env    : VLLM_ROCM_USE_AITER=1${extra_env:-  (no overrides)}"
 
 # --cleanenv : the host exports PYTHONHOME via the module system, and the
 #              image's python 3.14 then boots against it and dies.
@@ -360,7 +441,7 @@ echo "tp     : $tp   ctx: $ctx   port: $port"
 #              belongs to whoever ran first.
 setsid apptainer exec --cleanenv --rocm \\
   --bind "\$RUN/tmp:/tmp" --bind "$ROOT/hf:/hf" \\
-  --env HF_HOME=/hf --env VLLM_ROCM_USE_AITER=1 \\
+  --env HF_HOME=/hf --env VLLM_ROCM_USE_AITER=1$extra_env \\
   "\$SIF" bash -c "exec vllm serve '$repo' --host 127.0.0.1 --port $port \\
      --tensor-parallel-size $tp --max-model-len $ctx --gpu-memory-utilization 0.90 $*" \\
   > "\$RUN/server.log" 2>&1 &
@@ -391,7 +472,8 @@ JOB
   chmod +x "$ROOT/.serve-job.sh"
   local tag; tag=$(printf '%s' "$repo" | tr '/' '_' | cut -c1-28)
   local j
-  j=$(sbatch --parsable -p "$PART" -N1 -t 60 --job-name="serve" \
+  _depend
+  j=$(sbatch --parsable -p "$PART" -N1 -t 60 --job-name="serve" ${DEP[@]+"${DEP[@]}"} \
         -o "$ROOT/serve/${tag}-%j.log" "$ROOT/.serve-job.sh") || die "sbatch failed"
   echo "$j" > "$ROOT/last-serve"
   say "serve job $j   log $ROOT/serve/${tag}-$j.log"
@@ -445,6 +527,7 @@ case ${1:-help} in
   setup)  shift; cmd_setup "$@" ;;
   refresh) shift; cmd_refresh "$@" ;;
   versions) shift; cmd_versions "$@" ;;
+  sandbox-test) shift; cmd_sandbox_test "$@" ;;
   fetch)  shift; cmd_fetch "$@" ;;
   bench)  shift; cmd_bench "$@" ;;
   campaign) shift; cmd_campaign "$@" ;;
@@ -452,5 +535,10 @@ case ${1:-help} in
   cancel) shift; cmd_cancel "$@" ;;
   status) shift; cmd_status "$@" ;;
   logs)   shift; cmd_logs "$@" ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  # The header is the help. Printed to the line before the "Why a script"
+  # paragraph rather than to a line NUMBER: a fixed range silently drops the
+  # last subcommand off the help the next time one is added, and prints half
+  # a paragraph when one is not. tests/unit/test_bench_amd_modules.sh checks
+  # that every dispatched subcommand actually appears here.
+  *) sed -n '2,/^#  Why a script/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
 esac

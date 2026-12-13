@@ -146,64 +146,142 @@ def _judge(judge: Endpoint, question: str, official: str, candidate: str) -> tup
     return ("INCORRECT" not in text and "CORRECT" in text), ""
 
 
-def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
-        max_tokens: int = 4096, judge: Endpoint | None = None,
-        **_: Any) -> dict[str, Any]:
+# The judge the published v1.1 numbers were produced with. Anything else is a
+# different measurement, however good it is.
+PUBLISHED_JUDGE = "gpt-5.6-luna"
+
+SELF_NOTE = ("self-judged: a regression signal between precisions, NOT comparable "
+             "with published AA-LCR numbers")
+
+
+def _norm(name: str) -> str:
+    return "".join(c for c in name.lower() if c.isalnum())
+
+
+def judge_label(mode: str, judge_model: str) -> tuple[bool, str]:
+    """Return (comparable, note) for a run judged this way.
+
+    "Comparable" is a claim about the published AA-LCR numbers, so it is true
+    only when the judge IS the published judge. Supplying *a* judge is not the
+    same thing: a local endpoint makes the score comparable between our own
+    runs, which is a weaker and different statement, and the note has to say so
+    or the caveat disappears exactly when someone does the sensible thing and
+    stops the model grading itself.
+    """
+    if mode != "external":
+        return False, SELF_NOTE
+    if judge_model and _norm(judge_model) == _norm(PUBLISHED_JUDGE):
+        return True, ""
+    return False, (
+        f"judged by {judge_model or 'an unnamed judge'}: comparable between runs judged "
+        f"by the same model, NOT with published AA-LCR numbers (those use {PUBLISHED_JUDGE})"
+    )
+
+
+# Generation and judging are separate phases because they want different
+# weights on the GPU. One MI350P holds the 120B model under test with ~18 GiB
+# to spare; a judge cannot sit beside it, and the serving path deliberately
+# allows one server per node (B-1a). So: generate every answer, stop the
+# engine, start the judge on the same card, grade what was stored. One GPU
+# under load at a time (ADR-009), and a re-judge costs nothing - which matters
+# when generation is ~2 h and four of ten items time out inside it.
+ANSWERS_FILE = "aalcr-answers.jsonl"
+PHASES = ("generate", "judge", "both")
+
+
+def _generate(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int,
+              max_tokens: int) -> dict[str, Any]:
+    """Answer every question and store the answers. No judging, no score."""
     questions = load_questions(data_dir)
     if limit:
         questions = questions[:limit]
     root = _docs_root(data_dir)
-    grader = judge or endpoint
-    mode = "external" if judge else "self"
 
-    correct = errors = skipped = 0
+    errors = skipped = answered = 0
+    first_error = ""
+    with (out_dir / ANSWERS_FILE).open("w", encoding="utf-8") as fh:
+        for q in questions:
+            qid = q.get("question_id")
+            category = q.get("document_category") or q.get("parent_category") or ""
+            set_id = q.get("document_set_id") or ""
+            folder = _find_set(root, category, set_id)
+            if folder is None:
+                skipped += 1
+                fh.write(json.dumps({"question_id": qid,
+                                     "skipped": f"no document set {category}/{set_id}"}) + "\n")
+                continue
+            docs = []
+            for name in q["data_source_filenames"]:
+                f = folder / name.strip()
+                if f.is_file():
+                    docs.append(f.read_text(encoding="utf-8", errors="replace"))
+            if not docs:
+                skipped += 1
+                fh.write(json.dumps({"question_id": qid, "skipped": "document set empty"}) + "\n")
+                continue
+
+            documents_text = "\n\n".join(
+                f"BEGIN DOCUMENT {i + 1}:\n{d}\nEND DOCUMENT {i + 1}" for i, d in enumerate(docs)
+            )
+            question = q.get("question", "")
+            answer, _reasoning, err = endpoint.chat(
+                [{"role": "user", "content": PROMPT.format(
+                    documents_text=documents_text, question=question)}],
+                max_tokens=max_tokens,
+            )
+            if err:
+                errors += 1
+                first_error = first_error or err
+                fh.write(json.dumps({"question_id": qid, "error": err}) + "\n")
+                continue
+            answered += 1
+            fh.write(json.dumps({
+                "question_id": qid, "question": question,
+                "official": "; ".join(q["answer_criteria"]), "answer": answer,
+            }) + "\n")
+
+    return {"total": len(questions), "skipped": skipped, "errors": errors,
+            "answered": answered, "first_error": first_error}
+
+
+def _grade(grader: Endpoint, mode: str, judge_model: str, out_dir: Path) -> dict[str, Any]:
+    """Judge stored answers. Reads no documents and asks the model nothing."""
+    src = out_dir / ANSWERS_FILE
+    if not src.is_file():
+        raise RuntimeError(
+            f"no stored answers at {src}. The judge phase grades what the generate "
+            f"phase wrote; run `--phase generate` against the model under test first."
+        )
+    total = skipped = errors = correct = 0
     first_error = ""
     detail = (out_dir / "aalcr.jsonl").open("w", encoding="utf-8")
-    for q in questions:
-        category = q.get("document_category") or q.get("parent_category") or ""
-        set_id = q.get("document_set_id") or ""
-        folder = _find_set(root, category, set_id)
-        if folder is None:
-            skipped += 1
-            detail.write(json.dumps({"question_id": q.get("question_id"),
-                                     "skipped": f"no document set {category}/{set_id}"}) + "\n")
+    for line in src.open(encoding="utf-8"):
+        line = line.strip()
+        if not line:
             continue
-        docs = []
-        for name in q["data_source_filenames"]:
-            p = folder / name.strip()
-            if p.is_file():
-                docs.append(p.read_text(encoding="utf-8", errors="replace"))
-        if not docs:
+        rec = json.loads(line)
+        total += 1
+        if rec.get("skipped"):
             skipped += 1
-            detail.write(json.dumps({"question_id": q.get("question_id"),
-                                     "skipped": "document set empty"}) + "\n")
+            detail.write(line + "\n")
             continue
-
-        documents_text = "\n\n".join(
-            f"BEGIN DOCUMENT {i + 1}:\n{d}\nEND DOCUMENT {i + 1}" for i, d in enumerate(docs)
-        )
-        question = q.get("question", "")
-        answer, _reasoning, err = endpoint.chat(
-            [{"role": "user", "content": PROMPT.format(
-                documents_text=documents_text, question=question)}],
-            max_tokens=max_tokens,
-        )
-        if err:
+        if rec.get("error"):
             errors += 1
-            first_error = first_error or err
-            detail.write(json.dumps({"question_id": q.get("question_id"), "error": err}) + "\n")
+            first_error = first_error or rec["error"]
+            detail.write(line + "\n")
             continue
-        official = "; ".join(q["answer_criteria"])
-        ok, jerr = _judge(grader, question, official, answer)
+        ok, jerr = _judge(grader, rec.get("question", ""), rec.get("official", ""),
+                          rec.get("answer", ""))
         correct += ok
         detail.write(json.dumps({
-            "question_id": q.get("question_id"),
-            "correct": ok, "judge_error": jerr, "judge_mode": mode,
-            "answer": answer[:1500],
+            "question_id": rec.get("question_id"),
+            "correct": ok, "judge_error": jerr, "judge_mode": mode, "judge": judge_model,
+            "answer": str(rec.get("answer", ""))[:1500],
         }) + "\n")
     detail.close()
 
-    scored = len(questions) - skipped
+    scored = total - skipped
+    comparable, note = judge_label(mode, judge_model)
     return {
         "task": "aalcr",
         "n_samples": scored,
@@ -212,11 +290,48 @@ def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
         "first_error": first_error,
         "skipped": skipped,
         "judge_mode": mode,
-        "comparable": mode == "external",
+        "judge": judge_model or "the model under test",
+        "comparable": comparable,
         "scores": {"accuracy": round(correct / (scored or 1), 4)},
         "headline": "accuracy",
-        "note": (
-            "self-judged: a regression signal between precisions, NOT comparable "
-            "with published AA-LCR numbers"
-        ) if mode == "self" else "",
+        "note": note,
     }
+
+
+def run(endpoint: Endpoint, data_dir: Path, out_dir: Path, limit: int = 0,
+        max_tokens: int = 4096, judge: Endpoint | None = None,
+        phase: str = "both", **_: Any) -> dict[str, Any]:
+    if phase not in PHASES:
+        raise RuntimeError(f"unknown phase {phase!r}; expected one of {', '.join(PHASES)}")
+
+    if phase == "judge":
+        if judge is None:
+            raise RuntimeError(
+                "--phase judge needs --judge-url: the point of the split is that the "
+                "judge is a different model on the card the engine just gave up."
+            )
+        return _grade(judge, "external", judge.model, out_dir)
+
+    gen = _generate(endpoint, data_dir, out_dir, limit, max_tokens)
+
+    if phase == "generate":
+        # Deliberately no "scores" key. An answer nobody has graded is not a
+        # result, and a row with an empty score reads as a zero three tables
+        # downstream. suite.py keeps this out of results.jsonl entirely.
+        return {
+            "task": "aalcr",
+            "phase": "generate",
+            "deferred": True,
+            "n_samples": gen["total"] - gen["skipped"],
+            "generations": gen["total"] - gen["skipped"],
+            "errors": gen["errors"],
+            "first_error": gen["first_error"],
+            "skipped": gen["skipped"],
+            "answers": str(out_dir / ANSWERS_FILE),
+            "note": (f"{gen['answered']} answers stored, not yet judged; "
+                     f"run --phase judge with a judge endpoint"),
+        }
+
+    grader = judge or endpoint
+    mode = "external" if judge else "self"
+    return _grade(grader, mode, judge.model if judge else "", out_dir)

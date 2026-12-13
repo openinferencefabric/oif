@@ -1,0 +1,37 @@
+{
+  "_comment": [
+    "Per-task container images for the suites in ADR-035, pinned by digest.",
+    "Nothing here may be a tag: a tag is a different image next week and a score",
+    "against it compares with nothing (docs/RULES.md). `python3 bench/images.py",
+    "verify` fails the build if an entry is not repo@sha256:...",
+    "",
+    "Images are empty until a harness's task list has been read and resolved on",
+    "the login node, which is the only place with network:",
+    "  python3 bench/images.py resolve --suite <suite> --refs-file <file>",
+    "  python3 bench/images.py convert --suite <suite>",
+    "An empty list here is honest - it says the conversion step has not been run",
+    "- whereas a plausible-looking digest nobody resolved would not be."
+  ],
+  "suites": {
+    "agents-last-exam": {
+      "harness": "ale",
+      "images": {},
+      "note": "78 of 122 tasks are containers and 14 need an LLM judge; the judge half is AA-LCR's two-phase split, not this file's problem"
+    },
+    "deepswe-1.1": {
+      "harness": "r2e-gym",
+      "images": {},
+      "note": "one image per instance with hidden tests; the image count is the instance count, so convert with --limit while measuring disk"
+    },
+    "nl2repo": {
+      "harness": "nl2repo",
+      "images": {},
+      "note": "whole-repository generation scored in a container"
+    },
+    "terminal-bench-2.1": {
+      "harness": "harbor",
+      "images": {},
+      "note": "Harbor drives a Docker daemon through its API; the adapter replaces that call with ContainerSandbox, which is the part ADR-035 calls per-harness work"
+    }
+  }
+}

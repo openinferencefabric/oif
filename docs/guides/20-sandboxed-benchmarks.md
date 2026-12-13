@@ -189,3 +189,102 @@ one scoring higher has had its data change underneath it.
   precisions, nothing more.
 - **A missing dataset is never a zero.** A suite that cannot run records `rc=1`, empty scores
   and the reason; the report prints the note instead of a score.
+
+---
+
+## The second sandbox: whole-task images under Apptainer (ADR-035)
+
+> **Status: isolation proven on a node; no suite wired up yet.** `sandbox-test` returned
+> **9/9, 0 skipped** on a compute node (job 11034) — including `no_connect`, which proves the
+> block by attempting a real outbound connection rather than inferring it from a file.
+> ADR-035's precondition ("the isolation is proved before use") is therefore met. What is
+> *not* done: nothing here is wired into a scored suite, no real task image digests are
+> resolved, and all four container benchmarks are still listed as blocked by `suite.py --list`.
+> Shipping the sandbox is not shipping the suites.
+>
+> Two results worth carrying into any future debugging here, because both were discovered by
+> being wrong first:
+>
+> - **Use `--mem-mode rlimit` (the default). `cgroup` cannot work on this cluster** and fails
+>   0/9, not 8/9: Apptainer reaches its cgroup manager over the user's dbus *session* bus, and
+>   a Slurm batch step has no login session to provide one. `explain_apptainer()` translates
+>   the resulting FATAL, which otherwise reads as a runc documentation link.
+> - **Never check network isolation with `ls /sys/class/net`.** sysfs reports the interfaces of
+>   the namespace that *mounted* it, so an isolated container lists the host's NICs. This cost
+>   a full debugging cycle on job 11010, where a correct sandbox was reported as leaking. Read
+>   `/proc/net/dev`, which resolves per-netns on every read.
+
+SciCode scores a **snippet**, so it runs under bubblewrap against the host's own interpreter.
+Terminal-Bench, DeepSWE, NL2Repo and Agents' Last Exam score a **whole task** that ships as a
+container image with its own filesystem and hidden tests. bubblewrap cannot host that — the
+thing being isolated *is* a root filesystem — so those use `ContainerSandbox`.
+
+### The one thing to understand first
+
+**The login node can build an image but cannot run one.** Apptainer there is not setuid and the
+node has no `squashfuse`, so a SIF's squashfs cannot be mounted:
+
+```
+FATAL: ... while mounting image /proc/self/fd/5: squashfuse not found
+```
+
+That message names an internal file descriptor and reads like a broken image. It is not. It
+means *you are on the wrong node*. The split is deliberate and it is why the flow has two
+halves: **convert where there is network, execute where there is a GPU.**
+
+If a *compute* node ever reports the same, convert with `--format sandbox` instead — an
+extracted directory needs no squashfs and runs anywhere, at the cost of disk and inodes.
+
+### Convert — on the login node, which has network
+
+```bash
+# 1. tag -> digest, once per image. Nothing may be scored against a tag.
+python3 bench/images.py resolve --suite terminal-bench-2.1 --refs-file tasks.txt
+
+# 2. digest -> SIF. An allocation has no network, so this cannot wait until run time.
+python3 bench/images.py convert --suite terminal-bench-2.1 --limit 5
+
+# 3. what is ready, and what still has to be converted
+python3 bench/images.py status --suite terminal-bench-2.1
+
+# runs in CI: fails if any manifest entry is not repo@sha256:...
+python3 bench/images.py verify
+```
+
+The manifest `bench/task-images.json` ships with **empty image lists**. That is honest — it says
+the conversion step has not been run — where a plausible-looking digest nobody resolved would not
+be. Start with `--limit` and watch the disk: one image per task means the image count is the task
+count.
+
+### Prove the sandbox — on a compute node, before anything is scored
+
+```bash
+./bench/amd-fae/oif-amd.sh sandbox-test          # queues a 15-minute job
+./bench/amd-fae/oif-amd.sh logs <job-id>
+```
+
+Nine checks, each asserting something the container **printed**: `runs`, `not_root`,
+`no_network`, `no_default_route`, `root_readonly`, `scratch_writable`, `pid_isolated`,
+`memory_capped`, `timeout_enforced`. A container that fails to launch prints nothing, and
+nothing must never read as a pass — that mistake has been made twice in this repo already.
+
+With no argument it uses the engine SIF, which is fair: the selftest asserts properties of the
+**runtime**, not of the image. A task image has to pass the same checks before it scores anything.
+
+### What a score from these suites may claim
+
+This is the part that matters, and it is the reason ADR-035 exists rather than someone just
+swapping the runtime. ADR-034 had rejected an Apptainer substitute because a swapped runtime
+*"would produce numbers that no longer compare with the leaderboards those benchmarks exist for"*.
+Isolation is the easy half of answering that. The arithmetic is the half that gets lied about.
+
+- A task needing root, the Docker API, or the network **cannot run here**, and is reported
+  `unsupported` **with its reason — never as a wrong answer**. Scoring it zero would blame the
+  model for a property of our cluster.
+- Every run carries `tasks_executable / tasks_total`.
+- When those are equal the headline key is the benchmark's own, e.g. `resolve_rate`. When they
+  are not, the key is **`resolve_rate_subset`** and `comparable` is false. The name changes, not
+  just a flag, so no table can put the two in one column by accident.
+- A subset score is still perfectly comparable **between our own runs**, which is the question
+  this suite exists to answer. The note says so — a reader told only "not comparable" throws away
+  a number that was fit for their purpose.

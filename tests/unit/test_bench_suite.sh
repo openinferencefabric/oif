@@ -63,7 +63,14 @@ done
 for s in terminal-bench-2.1 deepswe-1.1 nl2repo agents-last-exam automationbench; do
   grep -q "$s" <<< "$out" || fail "$s must be listed as blocked, with its reason: $out"
 done
-grep -q "subuid" <<< "$out" || fail "the Docker blocker must name the actual cause: $out"
+# The cause moved, so the word pinned here moved with it. It used to be
+# "subuid": the four container suites were held up waiting for rootless podman.
+# That was the wrong thing to wait for - the cluster already runs every engine
+# image under Apptainer - so the reason now has to name the two pieces that are
+# genuinely missing. The assertion is no weaker: a shrug still fails it.
+grep -q "SIF" <<< "$out" || fail "the container blocker must say images need converting first: $out"
+grep -q "adapter" <<< "$out" || fail "the container blocker must say the harness drives a daemon: $out"
+grep -qi "subuid\|podman" <<< "$out" && fail "subuid/podman is no longer the blocker and must not be cited: $out"
 grep -qE "scicode +sandboxed" <<< "$out" || fail "scicode must be marked as sandboxed: $out"
 
 # ---------------------------------------------- a missing dataset is not a zero
@@ -124,6 +131,129 @@ class Stub:
 print(_judge(Stub(), 'q', 'a', 'b')[0])
 ")
 eq "$out" "False" "INCORRECT must not be parsed as CORRECT"
+
+# A judge that is not the published judge must not make the score "comparable".
+# Standing up a local judge endpoint is the obvious way to stop AA-LCR
+# self-judging, and it silently flips `comparable` to true and blanks the
+# caveat - so a number judged by an 8B model on our own node would be published
+# as an AA-LCR score. Comparable means comparable with the PUBLISHED numbers,
+# and that is a claim about the judge, not about whether one was supplied.
+out=$(run_py "
+from bench.suites.aalcr import judge_label, PUBLISHED_JUDGE
+c, n = judge_label('external', 'Qwen3-8B')
+assert c is False, 'a local judge must not be marked comparable'
+assert 'Qwen3-8B' in n, n
+assert 'NOT' in n, n
+c, n = judge_label('external', PUBLISHED_JUDGE)
+assert c is True, 'the published judge is the one comparable case'
+assert n == '', n
+c, n = judge_label('self', '')
+assert c is False and 'self-judged' in n, n
+print('ok')
+")
+eq "$out" "ok" "only the published judge makes an AA-LCR score comparable"
+
+# ------------------------------------------- AA-LCR generate / judge phases
+# The judge cannot share the card with the 120B model under test, so judging
+# is a second phase on the same GPU after the engine lets go. Two properties
+# have to hold or the split is worse than self-judging: a generate phase must
+# carry NO score (an ungraded answer is not a result, and an empty score reads
+# as a zero three tables downstream), and a judge phase must grade the stored
+# answers without asking the model under test anything at all.
+out=$("$PY" -c "
+import sys, json, pathlib, tempfile
+sys.path.insert(0, '$ROOT')
+from bench.suites import aalcr
+
+class Stub:
+    def __init__(self, reply): self.reply=reply; self.model='stub'; self.calls=0
+    def chat(self, *a, **k):
+        self.calls += 1
+        return (self.reply, '', '')
+
+out = pathlib.Path(tempfile.mkdtemp())
+# two answered, one generation failure, one skipped - written as the generate phase leaves them
+(out/aalcr.ANSWERS_FILE).write_text('\n'.join([
+    json.dumps({'question_id':'a','question':'q1','official':'o1','answer':'A'}),
+    json.dumps({'question_id':'b','question':'q2','official':'o2','answer':'B'}),
+    json.dumps({'question_id':'c','error':'TimeoutError: timed out'}),
+    json.dumps({'question_id':'d','skipped':'document set empty'}),
+]) + '\n', encoding='utf-8')
+
+engine = Stub('the model under test must not be asked')
+judge  = Stub('{\"verdict\": \"CORRECT\"}')
+r = aalcr.run(engine, pathlib.Path('/nonexistent'), out, judge=judge, phase='judge')
+
+assert engine.calls == 0, 'the judge phase asked the model under test %d times' % engine.calls
+assert judge.calls == 2, 'only answered items are judged, got %d' % judge.calls
+# three scored (one skipped), two correct, the timeout counts as wrong
+assert r['n_samples'] == 3, r
+assert r['errors'] == 1, r
+assert r['scores']['accuracy'] == round(2/3, 4), r
+assert r['judge'] == 'stub', r
+assert r['comparable'] is False, r
+print('ok')
+")
+eq "$out" "ok" "the judge phase grades stored answers and never calls the model under test"
+
+# a judge phase with no stored answers must say so, not score an empty set
+out=$("$PY" -c "
+import sys, pathlib, tempfile
+sys.path.insert(0, '$ROOT')
+from bench.suites import aalcr
+class Stub:
+    model='stub'
+    def chat(self,*a,**k): return ('CORRECT','','')
+try:
+    aalcr.run(Stub(), pathlib.Path('/none'), pathlib.Path(tempfile.mkdtemp()),
+              judge=Stub(), phase='judge')
+    print('no error')
+except RuntimeError as e:
+    print('generate' in str(e))
+")
+eq "$out" "True" "judging with nothing stored must name the generate phase, not score 0"
+
+# a judge phase without a judge endpoint is a configuration error, not a self-judge
+out=$("$PY" -c "
+import sys, pathlib, tempfile
+sys.path.insert(0, '$ROOT')
+from bench.suites import aalcr
+class Stub:
+    model='stub'
+    def chat(self,*a,**k): return ('CORRECT','','')
+try:
+    aalcr.run(Stub(), pathlib.Path('/none'), pathlib.Path(tempfile.mkdtemp()), phase='judge')
+    print('silently self-judged')
+except RuntimeError as e:
+    print('judge-url' in str(e) or 'judge_url' in str(e) or '--judge-url' in str(e))
+")
+eq "$out" "True" "--phase judge without a judge must fail, never fall back to self-judging"
+
+# suite.py must keep a deferred phase out of results.jsonl
+grep -q 'if result.get("deferred")' "$ROOT/bench/suite.py" \
+  && pass || fail "suite.py must not write a quality row for a phase that stored no score"
+grep -q '"phase": args.phase' "$ROOT/bench/suite.py" \
+  && pass || fail "the phase must reach the suite"
+
+# The generate phase must not carry a score key at all. An empty scores dict is
+# not neutral: report.py renders a missing score and a zero identically, and
+# campaign 10777 is the standing reminder of what that costs.
+out=$("$PY" -c "
+import sys, pathlib, tempfile
+sys.path.insert(0, '$ROOT')
+from bench.suites import aalcr
+aalcr._generate = lambda *a, **k: {'total':10,'skipped':1,'errors':2,'answered':7,'first_error':'boom'}
+class Stub:
+    model='stub'
+    def chat(self,*a,**k): return ('x','','')
+r = aalcr.run(Stub(), pathlib.Path('/none'), pathlib.Path(tempfile.mkdtemp()), phase='generate')
+assert 'scores' not in r, 'a generate phase must not carry a score: %r' % r
+assert r['deferred'] is True, r
+assert r['generations'] == 9 and r['errors'] == 2, r
+assert 'judge' in r['note'], r
+print('ok')
+")
+eq "$out" "ok" "the generate phase stores answers and reports no score"
 
 # ------------------------------------------- dataset pins must reach the cluster
 # merge_versions.py refuses to carry *image* pins to the cluster, because the
