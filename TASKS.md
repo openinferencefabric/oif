@@ -124,6 +124,7 @@ The goal is an apples-to-apples comparison: same model, same Dynamo version, sam
 - [ ] T-222 Compatibility check per overlay (worker registers, metrics exported, KV events if the engine supports them); results recorded in `docs/COMPATIBILITY.md`
 - [ ] T-223 One serving profile file (`profiles/*.yaml`) applied to both vendors: dtype, max model length, max batch, prefix caching, chunked prefill, scheduler settings
 - [ ] T-224 Benchmark matrix: {A6000, W7900} x {vLLM, SGLang} x {Dynamo default, latest overlay}; 3 repeats; HTML comparison report with versions, image digests, flags, power and clocks
+- [ ] T-225 **fractiond: cap the container, then drop the PyTorch fraction** (rocm-systems#16042 A/B, 2026-12-16): the lab's `oif-fractiond` (v0.18.3-oif-1cdf72aa1f29) writes `dmem.max` on the pod slice (`cgroupParent` in its log), while gpu-fractioning#175 as merged writes it on the container's cgroup through NRI. The kernel cap holds either way, but ROCr's fix only sees a cap inside the container's cgroup namespace. Rebuild amd-fractions from the merged upstream fractiond and re-run t139; once a ROCm release carries #16042, stop setting `PYTORCH_ALLOC_CONF=per_process_memory_fraction` for capped pods (it shrinks the already-capped total: 0.25 × 11,516 = 2,816 MiB). Evidence gpu-amd:~/rocr16042, lab-syscmds 2026-12-16
 - Checkpoint: a fair-comparison report the owner signs off for publication.
 
 ## Project 3: Unified API and AI gateway
