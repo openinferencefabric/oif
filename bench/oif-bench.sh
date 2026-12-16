@@ -480,9 +480,18 @@ start_server() {  # stack model
     esac >/dev/null
   fi
 }
-wait_ready() {  # model -> seconds until the first chat is answered; fails after 20 min or when the server exits
-  local m=$1 t0; t0=$(date +%s)
-  while [ $(( $(date +%s) - t0 )) -lt 1200 ]; do
+# model -> seconds until the first chat is answered; fails when the server exits,
+# or after BENCH_READY_TIMEOUT_S of it being alive but not answering.
+#
+# This cap was 1200s and that is what failed campaign 11035's successor: a 120B
+# FP8 checkpoint is ~112 GiB over shared storage and took ~36 min to load from a
+# cold cache, so the engine was still at 41/65 shards - with no error anywhere -
+# when the clock ran out. A dead engine is caught in the loop above by `kill -0`
+# and returns immediately, so this number only ever bounds a LOADING engine; it
+# costs nothing to be generous and costs a whole allocation to be tight.
+wait_ready() {
+  local m=$1 t0 limit=${BENCH_READY_TIMEOUT_S:-3600}; t0=$(date +%s)
+  while [ $(( $(date +%s) - t0 )) -lt "$limit" ]; do
     if [ "$CT_KIND" = apptainer ]; then
       { [ -s "$SRV_PID" ] && kill -0 "$(cat "$SRV_PID")" 2>/dev/null; } || return 1
     else

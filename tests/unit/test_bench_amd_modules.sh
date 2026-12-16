@@ -91,4 +91,41 @@ grep -qF 'VLLM_ROCM_USE_AITER=1$extra_env' "$S" ||
   fail "the serve path must append its overrides to the apptainer env flags"
 pass
 
+# ------------------------------------- job 11035: the readiness cap, not the engine
+# 11035 was killed at 25 min with the engine at 41/65 shards and NO error anywhere in 717 log lines. A 120B FP8
+# checkpoint is ~112 GiB over shared storage and takes ~36 min to load cold. Two separate caps were both too small,
+# and the campaign's was the smaller of the two - so releasing the dependency on 11036 would have spent a 48h
+# MI350P allocation to fail 5 minutes sooner than the 1h smoke did.
+#
+# The invariant: a readiness cap is a guess about slow storage, so it must be a SETTING, and it must fit inside the
+# wall clock of the job that hosts it. A constant that cannot be raised without editing the script is how a cold
+# cache turns into a failed campaign.
+grep -qF 'BENCH_READY_TIMEOUT_S' "$B" ||
+  fail "oif-bench.sh wait_ready must take its limit from BENCH_READY_TIMEOUT_S, not a hard-coded 1200"
+grep -qE 'while \[ \$\(\( \$\(date \+%s\) - t0 \)\) -lt 1200 \]' "$B" &&
+  fail "wait_ready still hard-codes 1200s; the campaign path dies before the smoke path does"
+grep -qF 'export BENCH_READY_TIMEOUT_S' "$S" ||
+  fail "the campaign job script must carry BENCH_READY_TIMEOUT_S to the compute node"
+pass
+
+# The serve smoke must wait long enough to actually serve, and its job wall must outlast its own readiness cap -
+# otherwise Slurm kills the job while the script is still politely waiting.
+grep -qF 'SERVE_WAIT_S' "$S" ||
+  fail "the serve path's readiness cap must be a setting (SERVE_WAIT_S), not a hard-coded 25 min"
+wall=$(sed -n '/^cmd_serve()/,/^}/p' "$S" | grep -oE 'SERVE_WALL_MIN:-[0-9]+' | head -1 | cut -d- -f2)
+capm=$(sed -n '/^cmd_serve()/,/^}/p' "$S" | grep -oE 'SERVE_WAIT_S:-[0-9]+' | head -1 | cut -d- -f2)
+[ -n "$wall" ] && [ -n "$capm" ] || fail "could not read the serve wall ($wall) or readiness cap ($capm)"
+[ "$(( capm / 60 ))" -lt "$wall" ] ||
+  fail "serve readiness cap ${capm}s does not fit inside the ${wall}min wall - Slurm would kill it mid-wait"
+pass
+
+# A "root cause" heading must either produce a cause or admit it has none. On 11035 it printed an empty grep, and the
+# slurmstepd teardown lines that followed in the job log read as the diagnosis. That is the same defect as a check
+# that passes when nothing ran, moved into the reporting path.
+grep -qF 'this is a TIMEOUT, not a crash' "$S" ||
+  fail "the serve failure path must distinguish a timeout from a crash instead of printing an empty exception grep"
+grep -qF 'Loading .*shards|Prefetching checkpoint' "$S" ||
+  fail "a timeout report must show how far the load actually got, or the reader cannot size the next cap"
+pass
+
 finish

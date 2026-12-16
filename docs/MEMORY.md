@@ -307,6 +307,18 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   that never repeats the ~2 h of generation. The generate phase deliberately returns **no** `scores` key:
   an empty score and a zero render the same way downstream, which is the mistake campaign 10777 made.
 
+- **2026-12-16, the readiness cap was two constants, and the smaller one was in the expensive path.**
+  Job 11035 was killed at 25 min with the engine at 41/65 shards and no error in 717 log lines: a 120B FP8
+  checkpoint is ~112 GiB over shared storage and takes ~36 min to load cold. Two caps existed and neither
+  was a setting - 25 min in `oif-amd.sh`'s smoke and **20 min** in `oif-bench.sh`'s `wait_ready`, which is
+  the campaign path. So the obvious fix, releasing the `afterok` dependency on the waiting campaign, would
+  have spent an MI350P allocation to fail five minutes sooner than the 1h smoke did. Both are now
+  `SERVE_WAIT_S` / `BENCH_READY_TIMEOUT_S`, defaulting to 70 and 60 min, and a test asserts the serve cap
+  fits inside its own Slurm wall. Two things worth keeping: a timeout and a crash are not the same failure
+  and must not print the same report - `wait_ready` returns immediately when the engine dies, so a generous
+  cap only ever bounds a LOADING engine and costs nothing; and the blocked job's stated reason
+  (`DependencyNeverSatisfied`) named the mechanism, not the cause, which is a good way to fix the wrong thing.
+
 - **2026-12-13, sysfs cannot see a network namespace.** The container selftest listed interfaces with
   `ls /sys/class/net` and reported a network leak on job 11010: four host NICs visible inside a
   container started with `--net --network none`. There was no leak. sysfs shows the interfaces of the

@@ -356,6 +356,9 @@ export BENCH_VLLM_EXTRA_ARGS="\${BENCH_VLLM_EXTRA_ARGS:-$VLLM_EXTRA}"
 # node's environment, so the job records the flags it actually ran with even
 # when it starts hours later in a different shell.
 export BENCH_ENGINE_ENV="${BENCH_ENGINE_ENV:-}"
+# Sized for a cold ~112 GiB checkpoint on shared storage (~36 min observed), not
+# for the 20 min the suite defaulted to. Captured at submit time like the rest.
+export BENCH_READY_TIMEOUT_S="${BENCH_READY_TIMEOUT_S:-3600}"
 set -a; . $ROOT/versions.env; set +a
 BASE=$ROOT/runs/campaign-\$SLURM_JOB_ID
 mkdir -p "\$BASE" "\$HF_HOME_HOST"
@@ -413,6 +416,10 @@ cmd_serve() {
   local repo=${1:?usage: oif-amd.sh serve <hf-repo> [vllm args]}; shift || true
   mkdir -p "$ROOT/serve"
   local tp=${TP:-2} ctx=${CTX:-8192} port=${PORT:-8011}
+  # Readiness cap, and the wall that must outlast it. 11035 died because a 25 min
+  # cap sat inside a 60 min wall while the engine needed ~36 min to load: the
+  # script gave up with 35 min of allocation still unused.
+  local wait_s=${SERVE_WAIT_S:-4200} wall=${SERVE_WALL_MIN:-90}
 
   # Extra engine env, given as VLLM_ENV="K=V K=V". Passed on the command line
   # and echoed into the log rather than edited into this file, because a kernel
@@ -446,8 +453,8 @@ setsid apptainer exec --cleanenv --rocm \\
      --tensor-parallel-size $tp --max-model-len $ctx --gpu-memory-utilization 0.90 $*" \\
   > "\$RUN/server.log" 2>&1 &
 SP=\$!
-echo "server pid \$SP, waiting up to 25 min"
-for i in \$(seq 300); do
+echo "server pid \$SP, waiting up to \$(( $wait_s / 60 )) min"
+for i in \$(seq $(( wait_s / 5 ))); do
   if curl -sf "http://127.0.0.1:$port/v1/models" >/dev/null 2>&1; then
     echo "READY after \$((i*5))s"
     curl -s "http://127.0.0.1:$port/v1/models" | head -c 300; echo
@@ -464,7 +471,20 @@ for i in \$(seq 300); do
 done
 echo "=== not ready - root cause ==="
 # the useful line is the exception, not the 200 frames of stack decoration
-tr -d '\r' < "\$RUN/server.log" | grep -E '^[A-Za-z_.]*(Error|Exception):' | sort -u | tail -5
+exc=\$(tr -d '\r' < "\$RUN/server.log" | grep -E '^[A-Za-z_.]*(Error|Exception):' | sort -u | tail -5)
+if [ -n "\$exc" ]; then
+  echo "\$exc"
+else
+  # No exception means the engine never crashed - it simply had not finished.
+  # Job 11035 is why this branch exists: the grep found nothing, "root cause"
+  # was printed above an empty result, and the next lines in the job log were
+  # slurmstepd teardown noise, which read exactly like the answer. A heading
+  # that promises a cause must either give one or say it has none.
+  echo "no exception in the server log: this is a TIMEOUT, not a crash."
+  echo "the engine was alive and had got this far:"
+  tr -d '\r' < "\$RUN/server.log" | grep -E 'Loading .*shards|Prefetching checkpoint' | tail -3
+  echo "if the shard count was still climbing, raise SERVE_WAIT_S (now \$(( $wait_s / 60 )) min)."
+fi
 echo "--- full log: \$RUN/server.log ---"
 kill -KILL -\$SP 2>/dev/null
 exit 1
@@ -473,7 +493,7 @@ JOB
   local tag; tag=$(printf '%s' "$repo" | tr '/' '_' | cut -c1-28)
   local j
   _depend
-  j=$(sbatch --parsable -p "$PART" -N1 -t 60 --job-name="serve" ${DEP[@]+"${DEP[@]}"} \
+  j=$(sbatch --parsable -p "$PART" -N1 -t "$wall" --job-name="serve" ${DEP[@]+"${DEP[@]}"} \
         -o "$ROOT/serve/${tag}-%j.log" "$ROOT/.serve-job.sh") || die "sbatch failed"
   echo "$j" > "$ROOT/last-serve"
   say "serve job $j   log $ROOT/serve/${tag}-$j.log"
