@@ -1,3 +1,5 @@
+#!/bin/bash
+# shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 PY=
 for c in python3 python; do command -v "$c" >/dev/null 2>&1 || continue; "$c" -c "import sys" >/dev/null 2>&1 && { PY=$(command -v "$c"); break; }; done
