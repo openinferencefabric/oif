@@ -43,7 +43,8 @@ pod_cap() {   # pod [pod]: dmem.max of its container's cgroup on the AMD node, i
   amd_node_run "$AMD_NODE" "d=\$(find /sys/fs/cgroup/kubepods.slice -maxdepth 2 -type d -name '*pod${uid//-/_}.slice' | head -1)
     awk '{ if (\$2 == \"max\") print \"max\"; else print int(\$2 / 1048576) }' \$d$sub/dmem.max"
 }
-ann() { kc -n "$NS" get pod "$1" -o jsonpath="{.metadata.annotations.nvidia\.com/container\.main\.$2}"; }
+ann() {   # pod key: the pod's annotation nvidia.com/container.main.<key>, dots escaped for kubectl's jsonpath
+  local k="nvidia.com/container.main.$2"; kc -n "$NS" get pod "$1" -o jsonpath="{.metadata.annotations.${k//./\\.}}"; }
 vram_mib() { amd_node_run "$AMD_NODE" "awk '{ print int(\$2 / 1048576) }' /sys/fs/cgroup/dmem.capacity | head -1"; }
 
 kc -n "$NS" apply -f - >/dev/null <<'EOF'
@@ -125,9 +126,9 @@ half_pod t139-polite polite.py
 wait_for "t139-polite holds 20 GiB" 900 5 bash -c "kubectl --kubeconfig $KCFG -n $NS logs t139-polite 2>/dev/null | grep -q 'HOLDING 20 GiB'" >/dev/null
 check "a half-GPU pod holds 20 GiB" grep -q 'HOLDING 20 GiB' <<< "$(logs t139-polite)"
 vram=$(vram_mib); cap=$(pod_cap t139-polite); want=$((vram / 2))
-info "VRAM $vram MiB; t139-polite dmem.max $cap MiB; annotations request $(ann t139-polite gpu-memory\.request), devices $(ann t139-polite gpus\.devices)"
-check "KAI's binder wrote the NVIDIA-style memory request ($want Mi)" [ "$(ann t139-polite gpu-memory\.request)" = "${want}Mi" ]
-check "and the GPU's PCI address as its device" grep -qE '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$' <<< "$(ann t139-polite gpus\.devices)"
+info "VRAM $vram MiB; t139-polite dmem.max $cap MiB; annotations request $(ann t139-polite gpu-memory.request), devices $(ann t139-polite gpus.devices)"
+check "KAI's binder wrote the NVIDIA-style memory request ($want Mi)" [ "$(ann t139-polite gpu-memory.request)" = "${want}Mi" ]
+check "and the GPU's PCI address as its device" grep -qE '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$' <<< "$(ann t139-polite gpus.devices)"
 check "its container's cgroup is capped at half the VRAM ($want MiB)" [ "$cap" = "$want" ]
 check "the pod's cgroup is not (the cap is visible inside the container's cgroup namespace)" [ "$(pod_cap t139-polite pod)" = max ]
 greedy_run
