@@ -21,7 +21,7 @@ Open Inference Fabric (OIF) assembles open-source AI infrastructure into a suite
 | Observability | Prometheus and Grafana with DCGM and AMD device metrics exporters, normalised into one vendor-neutral schema |
 | Platform | Upstream Kubernetes (kubeadm), NVIDIA GPU Operator, AMD GPU Operator |
 
-> **Status: v0.1 in development.** Multi-node HA and dual-vendor orchestration are advanced; serving and gateway are next. Start with the [install guides](docs/guides/README.md); progress is in [TASKS.md](TASKS.md).
+> **Status: v0.1 in development.** The NVIDIA path for Dynamo serving under Run:ai has been tested in the lab. The AMD serving image is not yet built, and the `oif bench` report has been validated with synthetic data; its W7900 lab run is pending. Start with the [install guides](docs/guides/README.md) for tested steps and their limits; see [TASKS.md](TASKS.md) for current project progress.
 
 ## Why
 
