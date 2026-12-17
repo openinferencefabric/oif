@@ -175,8 +175,10 @@ amd_fractions_build() {   # tag: build the four images once per tag (Job -> tarb
   wait_for "AMD GPU fractions build finished" 14400 15 bash -c \
     "kubectl --kubeconfig $KCFG -n oif-build get job amd-fractions-build -o jsonpath='{.status.conditions[*].type}' | grep -qE 'Complete|Failed'" || true
   kc -n oif-build logs job/amd-fractions-build 2>&1 | grep -E '^(==|ok|FAIL|---)' | sed 's/^/    /' | tee -a "$TLOG"
-  [ "$(kc -n oif-build get job amd-fractions-build -o jsonpath='{.status.succeeded}')" = 1 ] \
-    || die "AMD GPU fractions build failed (kubectl -n oif-build logs job/amd-fractions-build)"
+  if [ "$(kc -n oif-build get job amd-fractions-build -o jsonpath='{.status.succeeded}')" != 1 ]; then
+    kc -n oif-build logs job/amd-fractions-build --tail=30 2>&1 | sed 's/^/    | /' | tee -a "$TLOG"   # the error line too
+    die "AMD GPU fractions build failed (kubectl -n oif-build logs job/amd-fractions-build, kept for 1 h)"
+  fi
   for c in $KAI_COMPONENTS; do amd_fractions_import "kai-$c" "$KAI_PATCH_REGISTRY/$c:$tag"; done
   amd_fractions_import oif-amd-share "$AMD_SHARE_IMAGE"
   amd_fractions_import oif-fractiond "$FRACTIOND_IMAGE"
