@@ -1,9 +1,9 @@
 diff --git a/pkg/common/resources/oif_amd_gpu.go b/pkg/common/resources/oif_amd_gpu.go
 new file mode 100644
-index 0000000..fa04bcf
+index 0000000..c3d33bf
 --- /dev/null
 +++ b/pkg/common/resources/oif_amd_gpu.go
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,75 @@
 +// oif patch (open-inference-fabric T-126, ADR-032): GPU fractions on AMD GPUs. KAI's fraction path is written for
 +// NVIDIA; on a node whose GPUs are AMD, the reservation pod holds an amd.com/gpu and oif's NRI plugin gives the
 +// fractional pod that GPU (named by the annotations below), with soft memory isolation.
@@ -11,7 +11,12 @@ index 0000000..fa04bcf
 +package resources
 +
 +import (
++	"regexp"
++	"strconv"
++	"strings"
++
 +	v1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/api/resource"
 +
 +	"github.com/kai-scheduler/KAI-scheduler/pkg/common/constants"
 +)
@@ -23,7 +28,40 @@ index 0000000..fa04bcf
 +	OifAmdGpuAnnotation          = "oif.ai/amd-gpu"           // PCI address of the shared GPU
 +	OifAmdGpuContainerAnnotation = "oif.ai/amd-gpu-container" // the container that gets it
 +	OifAmdGpuFractionAnnotation  = "oif.ai/amd-gpu-fraction"  // the share of the GPU
++
++	// T-225: MiB of VRAM per GPU, exact (from the kernel's dmem.capacity), set by oif's installer on the nodes with
++	// the hard VRAM cap. AMD's node labeller rounds it (beta.amd.com/gpu.vram.45G for a W7900's 46,064 MiB), too
++	// coarse for a memory cap.
++	OifAmdGpuMemoryMibLabel = "oif.ai/amd-gpu-vram-mib"
++	amdGpuMemoryLabelPrefix = "beta.amd.com/gpu.vram"
 +)
++
++var amdGpuMemorySize = regexp.MustCompile(`\d+.*`)
++
++// AmdGpuMemoryMib (T-140, T-225): MiB of VRAM per GPU on an AMD GPU node, from oif's exact label, else from the AMD
++// node labeller's beta.amd.com/gpu.vram.<size> key (a Kubernetes quantity, as the pod-group controller parses it);
++// false when the node has neither or it cannot be read. The scheduler and the binder both size GPU memory with it.
++func AmdGpuMemoryMib(node *v1.Node) (int64, bool) {
++	if node == nil {
++		return 0, false
++	}
++	if mib, err := strconv.ParseInt(node.Labels[OifAmdGpuMemoryMibLabel], 10, 64); err == nil && mib > 0 {
++		return mib, true
++	}
++	for label := range node.Labels {
++		if !strings.HasPrefix(label, amdGpuMemoryLabelPrefix) {
++			continue
++		}
++		q, err := resource.ParseQuantity(amdGpuMemorySize.FindString(strings.TrimPrefix(label, amdGpuMemoryLabelPrefix)))
++		if err != nil {
++			continue
++		}
++		if b, ok := q.AsInt64(); ok && b > 0 {
++			return b / (1024 * 1024), true
++		}
++	}
++	return 0, false
++}
 +
 +// IsAmdGpuNode: the node offers amd.com/gpu and no nvidia.com/gpu.
 +func IsAmdGpuNode(node *v1.Node) bool {
