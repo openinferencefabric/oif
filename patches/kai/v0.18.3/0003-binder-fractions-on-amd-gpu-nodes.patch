@@ -100,21 +100,34 @@ index c8d47eb..c5144bf 100644
  	}
  
 diff --git a/pkg/binder/plugins/nvfractions/nv_fractions.go b/pkg/binder/plugins/nvfractions/nv_fractions.go
-index 80355e5..5c23082 100644
+index 80355e5..dad30af 100644
 --- a/pkg/binder/plugins/nvfractions/nv_fractions.go
 +++ b/pkg/binder/plugins/nvfractions/nv_fractions.go
-@@ -57,6 +57,10 @@ func (p *Plugin) PreBind(
+@@ -57,6 +57,14 @@ func (p *Plugin) PreBind(
  		bindingState.BindingPodAnnotations = map[string]string{}
  	}
  
 +	if resources.IsAmdGpuNode(node) {
-+		return setOifAmdShareAnnotations(bindRequest, containerRef.Container.Name, bindingState)
++		if err := setOifAmdShareAnnotations(bindRequest, containerRef.Container.Name, bindingState); err != nil {
++			return err
++		}
++		// oif patch (T-225): then, as on an NVIDIA GPU node, the container's GPU memory and device annotations, which
++		// KAI's gpu-fractioning fractiond (--gpu-vendor=amd) turns into the dmem cgroup VRAM cap
 +	}
 +
  	if err := setNvFractionsMemoryAnnotation(pod, node, bindRequest, containerRef.Container.Name, bindingState); err != nil {
  		return fmt.Errorf("failed to set NvFractions memory annotation: %w", err)
  	}
-@@ -78,6 +82,26 @@ func (p *Plugin) PreBind(
+@@ -66,7 +74,7 @@ func (p *Plugin) PreBind(
+ 	}
+ 
+ 	visibleDevices := bindingState.ReservedGPUIds
+-	if p.gpuDevicePluginUsesCdi {
++	if p.gpuDevicePluginUsesCdi && !resources.IsAmdGpuNode(node) { // oif patch (T-225): AMD GPUs by PCI address
+ 		visibleDevices = make([]string, len(bindingState.ReservedGPUIds))
+ 		for i, gpuID := range bindingState.ReservedGPUIds {
+ 			visibleDevices[i] = fmt.Sprintf(cdiDeviceNameFormat, gpuID)
+@@ -78,6 +86,47 @@ func (p *Plugin) PreBind(
  	return nil
  }
  
@@ -138,15 +151,72 @@ index 80355e5..5c23082 100644
 +	return nil
 +}
 +
++// nodeGpuMemoryMib is the node's memory per GPU in MiB: nvidia.com/gpu.memory, or (oif patch, T-225) on an AMD GPU
++// node the value the scheduler sizes fractions with (resources.AmdGpuMemoryMib), so both agree on a pod's share.
++func nodeGpuMemoryMib(node *v1.Node) (float64, error) {
++	if resources.IsAmdGpuNode(node) {
++		mib, ok := resources.AmdGpuMemoryMib(node)
++		if !ok {
++			return 0, fmt.Errorf("AMD GPU node has no readable %s or beta.amd.com/gpu.vram label", resources.OifAmdGpuMemoryMibLabel)
++		}
++		return float64(mib), nil
++	}
++	gpuMemoryStr, found := node.Labels[constants.NvidiaGpuMemory]
++	if !found {
++		return 0, fmt.Errorf("node does not include %s label", constants.NvidiaGpuMemory)
++	}
++	totalGPUMemoryMiB, err := strconv.ParseFloat(gpuMemoryStr, 64)
++	if err != nil || totalGPUMemoryMiB <= 0 {
++		return 0, fmt.Errorf("invalid %s label value %q", constants.NvidiaGpuMemory, gpuMemoryStr)
++	}
++	return totalGPUMemoryMiB, nil
++}
++
  // setNvFractionsMemoryAnnotation computes the allocated GPU memory from the node
  // total and the received portion and records it as the NvFractions request
  // annotation. The arithmetic is intentionally kept local to avoid depending on
+@@ -93,14 +142,9 @@ func setNvFractionsMemoryAnnotation(pod *v1.Pod, node *v1.Node, bindRequest *v1a
+ 		return fmt.Errorf("missing data for NvFractions annotation calculation")
+ 	}
+ 
+-	gpuMemoryStr, found := node.Labels[constants.NvidiaGpuMemory]
+-	if !found {
+-		return fmt.Errorf("node does not include %s label", constants.NvidiaGpuMemory)
+-	}
+-
+-	totalGPUMemoryMiB, err := strconv.ParseFloat(gpuMemoryStr, 64)
+-	if err != nil || totalGPUMemoryMiB <= 0 {
+-		return fmt.Errorf("invalid %s label value %q", constants.NvidiaGpuMemory, gpuMemoryStr)
++	totalGPUMemoryMiB, err := nodeGpuMemoryMib(node)
++	if err != nil {
++		return err
+ 	}
+ 
+ 	gpuPortion, err := strconv.ParseFloat(bindRequest.Spec.ReceivedGPU.Portion, 64)
+@@ -135,14 +179,9 @@ func setGpuMemoryPortionLimitAnnotation(pod *v1.Pod, node *v1.Node, containerNam
+ 		return fmt.Errorf("missing node data for gpu-memory.portion.limit annotation calculation")
+ 	}
+ 
+-	gpuMemoryStr, found := node.Labels[constants.NvidiaGpuMemory]
+-	if !found {
+-		return fmt.Errorf("node does not include %s label", constants.NvidiaGpuMemory)
+-	}
+-
+-	totalGPUMemoryMiB, err := strconv.ParseFloat(gpuMemoryStr, 64)
+-	if err != nil || totalGPUMemoryMiB <= 0 {
+-		return fmt.Errorf("invalid %s label value %q", constants.NvidiaGpuMemory, gpuMemoryStr)
++	totalGPUMemoryMiB, err := nodeGpuMemoryMib(node)
++	if err != nil {
++		return err
+ 	}
+ 
+ 	portionLimit, err := strconv.ParseFloat(rawPortionLimit, 64)
 diff --git a/pkg/binder/plugins/nvfractions/oif_amd_gpu_test.go b/pkg/binder/plugins/nvfractions/oif_amd_gpu_test.go
 new file mode 100644
-index 0000000..447ef15
+index 0000000..7f4b68e
 --- /dev/null
 +++ b/pkg/binder/plugins/nvfractions/oif_amd_gpu_test.go
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,74 @@
 +package nvfractions
 +
 +import (
@@ -165,11 +235,16 @@ index 0000000..447ef15
 +)
 +
 +func oifAmdCase(portion string, ids ...string) (*v1.Pod, *v1.Node, *v1alpha2.BindRequest, *state.BindingState) {
++	return oifAmdCaseLabels(map[string]string{resources.OifAmdGpuMemoryMibLabel: "46064"}, portion, ids...)
++}
++
++func oifAmdCaseLabels(labels map[string]string, portion string, ids ...string) (*v1.Pod, *v1.Node, *v1alpha2.BindRequest, *state.BindingState) {
 +	pod := &v1.Pod{
 +		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{}},
 +		Spec:       v1.PodSpec{Containers: []v1.Container{{Name: "main"}}},
 +	}
-+	node := &v1.Node{Status: v1.NodeStatus{Allocatable: v1.ResourceList{"amd.com/gpu": resource.MustParse("1")}}}
++	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Labels: labels},
++		Status: v1.NodeStatus{Allocatable: v1.ResourceList{"amd.com/gpu": resource.MustParse("1")}}}
 +	br := &v1alpha2.BindRequest{Spec: v1alpha2.BindRequestSpec{
 +		ReceivedResourceType: bindercommon.ReceivedTypeFraction,
 +		ReceivedGPU:          &v1alpha2.ReceivedGPU{Portion: portion},
@@ -177,16 +252,29 @@ index 0000000..447ef15
 +	return pod, node, br, &state.BindingState{ReservedGPUIds: ids}
 +}
 +
-+// oif patch (T-126): on an AMD GPU node the binder names the GPU for oif's NRI plugin instead of NVIDIA's annotations.
++// oif patch (T-126, T-225): on an AMD GPU node the binder names the GPU for oif's NRI plugin and, as on an NVIDIA GPU
++// node, writes the container's GPU memory and device annotations (the device by PCI address), which fractiond caps.
 +func TestOifPreBindAmdNode(t *testing.T) {
-+	pod, node, br, st := oifAmdCase("0.5", "0000:03:00.0")
++	for _, cdi := range []bool{false, true} {
++		pod, node, br, st := oifAmdCase("0.5", "0000:03:00.0")
++		assert.NoError(t, New(cdi).PreBind(context.Background(), pod, node, br, st))
++		a := st.BindingPodAnnotations
++		assert.Equal(t, "0000:03:00.0", a[resources.OifAmdGpuAnnotation])
++		assert.Equal(t, "main", a[resources.OifAmdGpuContainerAnnotation])
++		assert.Equal(t, "0.5", a[resources.OifAmdGpuFractionAnnotation])
++		assert.Equal(t, "0000:03:00.0", a[resources.CalcGpuVisibleDevicesAnnotationForContainer("main")], "PCI address, no CDI name (cdi=%v)", cdi)
++		assert.Equal(t, "23032Mi", a[resources.CalcGpuFractionAnnotationForContainer("main")], "half of the exact 46064 MiB")
++	}
++}
++
++func TestOifPreBindAmdNodeMemoryLabels(t *testing.T) {
++	pod, node, br, st := oifAmdCaseLabels(map[string]string{"beta.amd.com/gpu.vram.45G": "1"}, "0.25", "0000:03:00.0")
 +	assert.NoError(t, New(false).PreBind(context.Background(), pod, node, br, st))
-+	a := st.BindingPodAnnotations
-+	assert.Equal(t, "0000:03:00.0", a[resources.OifAmdGpuAnnotation])
-+	assert.Equal(t, "main", a[resources.OifAmdGpuContainerAnnotation])
-+	assert.Equal(t, "0.5", a[resources.OifAmdGpuFractionAnnotation])
-+	assert.Empty(t, a[resources.CalcGpuVisibleDevicesAnnotationForContainer("main")], "no NVIDIA visible devices on an AMD node")
-+	assert.Empty(t, a[resources.CalcGpuFractionAnnotationForContainer("main")], "no NVIDIA memory request on an AMD node")
++	assert.Equal(t, "10728Mi", st.BindingPodAnnotations[resources.CalcGpuFractionAnnotationForContainer("main")],
++		"without oif's exact label: a quarter of AMD's rounded 45G (42915 MiB)")
++
++	pod, node, br, st = oifAmdCaseLabels(nil, "0.5", "0000:03:00.0")
++	assert.Error(t, New(false).PreBind(context.Background(), pod, node, br, st), "no GPU memory label, as on an NVIDIA node")
 +}
 +
 +func TestOifPreBindAmdNodeRefused(t *testing.T) {

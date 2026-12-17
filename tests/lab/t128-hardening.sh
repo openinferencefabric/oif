@@ -84,12 +84,18 @@ fi
 
 # ---------------------------------------------------------------- default: policy, plugin, memory, whole and half GPU
 echo "T-128 AMD GPU sharing: guard, plugin, memory isolation, whole and half GPU on one node"
-NS=$(runai_api project-pools team-c nvidia=1 amd=2)
+NS=$(runai_api project-pools team-c nvidia=1 amd=1)
+# project-pools leaves an existing project's quota alone: raise team-c's AMD quota to 2 for section 4 explicitly and
+# wait until KAI's queue has it, else a whole GPU next to a half would wait on quota instead of on the GPU
+runai_api project-quota team-c amd=2 || { echo "could not raise team-c's AMD quota"; exit 2; }
+wait_for "queue team-c-amd at 2 GPUs" 180 5 bash -c \
+  "[ \"\$(kubectl --kubeconfig $KCFG get queue team-c-amd -o jsonpath='{.spec.resources.gpu.quota}')\" = 2 ]" >/dev/null \
+  || { echo "queue team-c-amd did not reach a quota of 2 GPUs"; exit 2; }
 ROCM=$ROCM_PYTORCH_IMAGE
 cleanup() { kc -n "$NS" delete pod -l app.kubernetes.io/part-of=oif-t128 --ignore-not-found --wait=true >/dev/null 2>&1
   kc -n "$NS" delete configmap t128-probe --ignore-not-found >/dev/null 2>&1; }
 cleanup
-trap 'cleanup; runai_api project-pools team-c nvidia=1 amd=1 >/dev/null 2>&1' EXIT
+trap 'cleanup; runai_api project-quota team-c amd=1 >/dev/null 2>&1' EXIT
 phase() { kc -n "$NS" get pod "$1" -o jsonpath='{.status.phase}' 2>/dev/null; }
 logs() { kc -n "$NS" logs "$1" 2>/dev/null; }
 
@@ -198,19 +204,23 @@ check "removing the GPU annotation is refused" refused kc -n "$NS" annotate pod 
 check "adding another oif.ai/amd-gpu* annotation is refused" refused kc -n "$NS" annotate pod t128-polite --dry-run=server "oif.ai/amd-gpu-container=other"
 check "other annotations still change freely" kc -n "$NS" annotate pod t128-polite --overwrite --dry-run=server "oif.ai/t128-note=fine"
 
-# 4. a whole GPU and a half on the one AMD GPU: never both (team-c has 2 AMD GPUs of quota for this run)
+# 4. a whole GPU and a half on the one AMD GPU: never both (team-c has 2 AMD GPUs of quota for this run, so only the GPU can make a pod wait)
 kc -n "$NS" delete pod t128-greedy --wait=true >/dev/null 2>&1
 whole_pod t128-whole
 sleep 60
 check "a whole AMD GPU waits while a half is in use" [ "$(phase t128-whole)" = Pending ]
-info "t128-whole: $(kc -n "$NS" get events --field-selector involvedObject.name=t128-whole -o jsonpath='{.items[-1:].message}' 2>/dev/null | cut -c1-160)"
+why=$(kc -n "$NS" get events --field-selector involvedObject.name=t128-whole -o jsonpath='{.items[-1:].message}' 2>/dev/null)
+info "t128-whole: ${why:0:160}"
+check "it waits for the GPU, not on quota" bash -c "[ -n \"\$1\" ] && ! grep -q OverQuota <<< \"\$1\"" _ "$why"
 kc -n "$NS" delete pod t128-polite --wait=true >/dev/null 2>&1
 wait_for "t128-whole runs once the half is gone" 300 5 bash -c "[ \"\$(kubectl --kubeconfig $KCFG -n $NS get pod t128-whole -o jsonpath='{.status.phase}')\" = Running ]" >/dev/null
 check "the whole GPU runs once the half is gone" [ "$(phase t128-whole)" = Running ]
 half_pod t128-half polite.py
 sleep 60
 check "a half waits while the whole GPU is in use" [ "$(phase t128-half)" = Pending ]
-info "t128-half: $(kc -n "$NS" get events --field-selector involvedObject.name=t128-half -o jsonpath='{.items[-1:].message}' 2>/dev/null | cut -c1-160)"
+why=$(kc -n "$NS" get events --field-selector involvedObject.name=t128-half -o jsonpath='{.items[-1:].message}' 2>/dev/null)
+info "t128-half: ${why:0:160}"
+check "it waits for the GPU, not on quota" bash -c "[ -n \"\$1\" ] && ! grep -q OverQuota <<< \"\$1\"" _ "$why"
 kc -n "$NS" delete pod t128-whole --wait=true >/dev/null 2>&1
 wait_for "t128-half runs once the whole GPU is free" 300 5 bash -c "[ \"\$(kubectl --kubeconfig $KCFG -n $NS get pod t128-half -o jsonpath='{.status.phase}')\" = Running ]" >/dev/null
 check "the half runs once the whole GPU is free" [ "$(phase t128-half)" = Running ]

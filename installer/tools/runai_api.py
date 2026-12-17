@@ -8,6 +8,7 @@ never printed. Commands:
   project NAME GPU_DESERVED GPU_LIMIT    create the project if missing (GPU_LIMIT -1 = no limit; quota in node pool
                                          "default"), print its namespace
   project-pools NAME POOL=GPUS...        create the project if missing with a GPU quota per node pool, print its namespace
+  project-quota NAME POOL=GPUS...        set an existing project's GPU quota in those node pools (others unchanged)
   node-pool NAME LABEL_KEY LABEL_VALUE   create the node pool if missing (nodes with that label) and wait until it is Ready
   pools                                  print each node pool: name, phase, nodes and GPU count
   departments                            print each department's default node pool order
@@ -161,6 +162,24 @@ def project(token: str, name: str, quotas: dict) -> None:
             return
         time.sleep(5)
     sys.exit(f"project {name} has no namespace after 5 min")
+
+
+def project_quota(token: str, name: str, quotas: dict) -> None:
+    """Set an existing project's GPU quota (deserved) in the node pools named; its other node pools stay unchanged.
+    project-pools only sets quotas when it creates a project, so a reinstall never resets a quota changed since."""
+    status, out = call("GET", "/api/v1/org-unit/projects", token=token)
+    if status != 200:
+        sys.exit(f"GET projects: HTTP {status} {out}")
+    p = next((x for x in out.get("projects", []) if x.get("name") == name), None)
+    if not p:
+        sys.exit(f"no project {name}")
+    resources = []
+    for pool_name, deserved in quotas.items():
+        pool = node_pool(token, p.get("clusterId") or clusters(token)[0]["uuid"], pool_name)
+        resources.append({"nodePool": {"id": pool["id"], "name": pool["name"]}, "gpu": {"deserved": deserved}})
+    status, out = call("PATCH", f"/api/v1/org-unit/projects/{p['id']}/resources", resources, token)
+    if status not in (200, 201, 202):
+        sys.exit(f"quota of project {name}: HTTP {status} {out}")
 
 
 def try_login(user: str, password: str) -> str | None:
@@ -438,6 +457,8 @@ def main() -> None:
             pool, _, gpus = q.partition("=")
             quotas[pool] = (float(gpus), -1)
         project(token, sys.argv[2], quotas)
+    elif cmd == "project-quota" and len(sys.argv) >= 4:
+        project_quota(token, sys.argv[2], {q.partition("=")[0]: float(q.partition("=")[2]) for q in sys.argv[3:]})
     elif cmd == "node-pool" and len(sys.argv) == 5:
         create_node_pool(token, *sys.argv[2:])
     elif cmd == "pools":

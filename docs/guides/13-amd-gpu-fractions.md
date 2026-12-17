@@ -9,7 +9,7 @@ Step T-126 (ADR-032, spike S-7), with the hard VRAM cap of T-139 (spike S-8). Te
 - Run:ai counts the fractions: the Workloads page shows 0.5 GPU and 22.5 GB each in pool `amd`; with 1 AMD GPU of quota, two halves run and a third waits (`team-c-amd quota is 1 GPUs, while 1 GPUs are already allocated`).
 - NVIDIA fractions (guide 11) and whole GPUs of both vendors work as before.
 
-**Memory isolation is hard where the kernel supports it (T-139).** KAI's gpu-fractioning `fractiond`, with oif's AMD backend, caps each fraction pod's GPU memory with the Linux dmem cgroup: `dmem.max` on the pod's cgroup is its share of the VRAM, and the kernel refuses allocations past it. This needs Linux 6.14 or newer with `amdgpu` (the lab's Ubuntu 26.04 runs 7.0). Measured on the W7900:
+**Memory isolation is hard where the kernel supports it (T-139).** KAI's gpu-fractioning `fractiond` (its AMD backend, upstream since gpu-fractioning#175) caps each fraction pod's GPU memory with the Linux dmem cgroup: `dmem.max` on the container's cgroup is its share of the VRAM, and the kernel refuses allocations past it (T-225: from the same per-container annotations KAI's binder writes on NVIDIA GPU nodes). This needs Linux 6.14 or newer with `amdgpu` (the lab's Ubuntu 26.04 runs 7.0). Measured on the W7900:
 
 - a 0.25 pod asking for 30 GiB was stopped at 11,264 MiB by its 11,516 MiB cap, while a 0.5 pod on the same GPU allocated 20 GiB;
 - a 0.5 pod whose vLLM asked for 0.9 of the GPU was refused with `HIP out of memory` at its 22.5 GiB cap;
@@ -28,7 +28,7 @@ How it works:
 | --- | --- |
 | KAI Scheduler v0.18.3, rebuilt with oif's patches (`patches/kai/`), on every cluster with an AMD GPU (T-141; KAI's stock images without AMD GPUs or with `AMD_FRACTIONS=none`) | the scheduler skips NVIDIA's readiness check on AMD GPU nodes; the binder reserves the GPU with a reservation pod that holds an `amd.com/gpu`, and writes the GPU's PCI address into the pod (`oif.ai/amd-gpu`); the scheduler reads an AMD node's GPU memory from AMD's label `beta.amd.com/gpu.vram.<size>`, so fractions by GPU memory (12 GB) schedule there (0005, T-140); on a node with GPUs of both vendors, a pod's whole GPUs of one vendor must fit that vendor's free GPUs (0006, T-116); a required topology level is honoured in a pool whose nodes share one domain, such as a one-node pool (0007, T-132) |
 | oif-amd-share, an NRI plugin (`images/oif-amd-share/`), on every AMD GPU node | when containerd creates the pod's container, gives it `/dev/kfd` and that GPU's `/dev/dri` nodes, and sets `OIF_GPU_MEMORY_FRACTION` |
-| fractiond from KAI's gpu-fractioning with oif's AMD backend (`--gpu-vendor=amd`, built from `GPU_FRACTIONING_REF` in `versions.env`), DaemonSet `oif-fractiond` on AMD nodes labelled `oif.ai/amd-vram-cap=dmem` | when containerd creates a fraction pod's container, writes `dmem.max` = share × VRAM on the pod's cgroup (T-139); refuses the container if it cannot |
+| fractiond from KAI's gpu-fractioning (`--gpu-vendor=amd`, built from `GPU_FRACTIONING_REPO`/`GPU_FRACTIONING_REF` in `versions.env`), DaemonSet `oif-fractiond` on AMD nodes labelled `oif.ai/amd-vram-cap=dmem` | when containerd creates a fraction pod's container, reads KAI's `nvidia.com/container.<name>.gpu-memory.request` and `.gpus.devices` (the GPU's PCI address) and has the runtime write `dmem.max` = share × VRAM on the container's cgroup (T-139, T-225); refuses the container if it cannot. The VRAM is the node label `oif.ai/amd-gpu-vram-mib`, read from `dmem.capacity` by the installer |
 | ValidatingAdmissionPolicy `oif-amd-share-annotations` | only KAI's binder may set the `oif.ai/amd-gpu` annotations, so no one gets a GPU outside Run:ai's quotas |
 | containerd on AMD-only GPU nodes | runtime class `nvidia` runs `runc` there: KAI's admission gives every fraction pod that class before a node is chosen |
 
@@ -156,19 +156,23 @@ The lab test `tests/lab/t126-amd-fractions.yaml` runs two halves and a third on 
 
 ```bash
 kubectl -n oif-system get pods -l app=oif-fractiond -o wide          # fractiond on every capped AMD node
-kubectl -n oif-system logs ds/oif-fractiond | grep 'capped AMD GPU memory'
-# on the AMD node: the pod's cgroup, by the pod's UID with - written as _
+kubectl -n oif-system logs ds/oif-fractiond | grep 'adjusting container with AMD GPU memory limits'
+kubectl -n runai-<project> get pod <pod> -o jsonpath='{.metadata.annotations}'   # nvidia.com/container.<name>.*
+# on the AMD node: the container's cgroup, by the pod's UID (with - written as _) and the container's ID
 uid=$(kubectl -n runai-<project> get pod <pod> -o jsonpath='{.metadata.uid}' | tr - _)
-cat /sys/fs/cgroup/kubepods.slice/*/*pod${uid}.slice/dmem.max
+cid=$(kubectl -n runai-<project> get pod <pod> -o jsonpath='{.status.containerStatuses[0].containerID}'); cid=${cid#containerd://}
+cat /sys/fs/cgroup/kubepods.slice/*/*pod${uid}.slice/cri-containerd-${cid}.scope/dmem.max
 ```
 
 ```text
 oif-fractiond-x2k8w   1/1   Running   gpu-amd
-... "msg":"capped AMD GPU memory","pod":"ui-amd-a","gpu":"0000:03:00.0","fraction":0.5,"limitMiB":23032 ...
+... "msg":"adjusting container with AMD GPU memory limits","container":"main","pod":"ui-amd-a","requestMiB":23032,"limitMiB":23032,"devices":["0000:03:00.0"] ...
 drm/0000:03:00.0/vram 24150802432
 ```
 
-`sudo tests/lab/t139-vram-cap.sh` (T-139) checks the cap end to end: the node label, fractiond on the AMD backend, `dmem.max` at half the VRAM on each half-GPU pod, a pod that lifts PyTorch's cap stopped at its share while its neighbour still allocates; `--expect-off` after `AMD_VRAM_CAP=none`.
+The pod's own cgroup has no cap (`max`): the cap sits on the container, inside the container's cgroup namespace, where ROCm builds with rocm-systems#16042 report it as the GPU's memory.
+
+`sudo tests/lab/t139-vram-cap.sh` (T-139, T-225) checks the cap end to end: the node labels, fractiond on the AMD backend, KAI's memory and device annotations, `dmem.max` at half the VRAM on each half-GPU pod's container (and none on the pod), a pod that lifts PyTorch's cap stopped at its share while its neighbour still allocates; `--expect-off` after `AMD_VRAM_CAP=none`.
 
 `sudo tests/lab/t128-hardening.sh` (T-128) checks the rest: the plugin names its GPUs at start, only the binder may set the `oif.ai/amd-gpu*` annotations, a whole AMD GPU and a half never run on the one GPU together (the second waits on quota), the memory limit above (hard with the cap, soft without); options for a replaced image on a node, `AMD_FRACTIONS=none` and a `cluster-redis` restart with a workspace open (it stays logged in). Output: `docs/evidence/T-128/`. The plugin's log on each AMD GPU node starts with:
 
@@ -182,8 +186,8 @@ oif-amd-share: AMD GPUs on this node: 0000:03:00.0
 | --- | --- |
 | On AMD-only GPU nodes: `/etc/containerd/conf.d/90-oif-amd-fractions.toml` (runtime `nvidia` = runc), containerd restarted once | the file (and the folder, if oif created it) is removed |
 | Five images in containerd on every node: `oif.local/kai-scheduler/{scheduler,binder,resourcereservation}`, `oif.local/oif/oif-amd-share`, `oif.local/oif/oif-fractiond` | go with containerd's data |
-| On capped AMD nodes: `dmem.max` on each fraction pod's cgroup; `dmem` turned on in `cgroup.subtree_control` above the pods where the kubelet had not already (kernel 7.0's kubelet has) | the pod's cap goes with the pod; the controller setting goes with the next reboot |
-| Cluster: node label `oif.ai/amd-vram-cap=dmem` and DaemonSet `oif-fractiond` (T-139) | `AMD_VRAM_CAP=none` (`sudo ./oif install --reconfigure`) removes both; running pods keep their cap until they end |
+| On capped AMD nodes: `dmem.max` on each fraction pod's container cgroup; `dmem` turned on in `cgroup.subtree_control` above the pods where the kubelet had not already (kernel 7.0's kubelet has) | the pod's cap goes with the pod; the controller setting goes with the next reboot |
+| Cluster: node labels `oif.ai/amd-vram-cap=dmem` and `oif.ai/amd-gpu-vram-mib` and DaemonSet `oif-fractiond` (T-139, T-225) | `AMD_VRAM_CAP=none` (`sudo ./oif install --reconfigure`) removes them; running pods keep their cap until they end |
 | Cluster: RunaiConfig points KAI at the patched images; namespace `oif-system` (plugin DaemonSet); policy `oif-amd-share-annotations` | go with Run:ai and the cluster; `AMD_FRACTIONS=none` in `.env` (`sudo ./oif install --reconfigure`) puts KAI's stock images back and removes the plugin; `AMD_FRACTIONS=all` (an empty value keeps the saved `none`) turns them on again |
 
 ## Troubleshooting
@@ -198,7 +202,7 @@ oif-amd-share: AMD GPUs on this node: 0000:03:00.0
 | vLLM on half an AMD GPU fails at start with `HIP out of memory` | The VRAM cap stopped it: vLLM sizes itself from the whole GPU. Set `--gpu-memory-utilization` to the share or just below (`0.45` for half). |
 | A pod fails with out-of-memory although the GPU is half free | With the cap: the pod asked for more than its own share (as above). Without it (soft share): its neighbour does not keep to its share; set the framework's memory limit from `OIF_GPU_MEMORY_FRACTION` in both. |
 | Install warns `no amdgpu VRAM region in /sys/fs/cgroup/dmem.capacity` | The node's kernel is older than 6.14 or `amdgpu` is not bound: its fractions keep a soft share. Move the node to a kernel with the dmem controller and run `sudo ./oif install` again. |
-| A half-GPU pod on a capped node never starts: `CreateContainer` error from the NRI plugin `oif-amd-vram-cap` | fractiond could not cap it and refuses it rather than run it uncapped: `kubectl -n oif-system logs ds/oif-fractiond` names the reason (no VRAM region for the GPU, pod cgroup not found). |
+| A half-GPU pod on a capped node never starts: `CreateContainer` error from the NRI plugin `oif-amd-vram-cap` | fractiond could not cap it and refuses it rather than run it uncapped: `kubectl -n oif-system logs ds/oif-fractiond` names the reason (no VRAM region for the GPU, no memory annotation). |
 | Fraction pods started before the cap was installed are not capped | fractiond caps a pod when its containers are created: restart those workloads. |
 | A fraction asks for GPU memory in GiB instead of % of the device | Not tested on AMD: use % of the device. |
 | The plugin log says `WARNING: no AMD GPU with a DRM device under /sys/bus/pci/devices` | amdgpu is not bound to the GPU on that node (or it is isolated with vfio): check guide 06; half-GPU pods there would be refused. |

@@ -106,8 +106,9 @@ amd_node_run() {   # node-name command: run the command on that Kubernetes node 
   done 3< <(nodes_list)
   return 1
 }
+AMD_VRAM_MIB_LABEL=oif.ai/amd-gpu-vram-mib   # read by the patched KAI scheduler and binder (patches/kai, 0001)
 amd_vram_cap() {   # nodes: the hard VRAM cap (T-139) on the AMD nodes whose kernel caps VRAM with dmem; soft elsewhere
-  local n hard="" soft="" k
+  local n hard="" soft="" k mib
   if [ "${AMD_VRAM_CAP:-}" = none ]; then
     amd_vram_cap_off; VRAM_CAP_MSG="memory isolation is soft (AMD_VRAM_CAP=none)"; return 0
   fi
@@ -117,10 +118,16 @@ amd_vram_cap() {   # nodes: the hard VRAM cap (T-139) on the AMD nodes whose ker
       warn "$n (kernel $k): no amdgpu VRAM region in /sys/fs/cgroup/dmem.capacity (needs Linux 6.14+): its AMD fractions keep a soft memory share"
     fi
   done
-  # label the capable nodes first, then unlabel the rest, so a node that stays capable never loses its fractiond
-  for n in $hard; do kc label node "$n" oif.ai/amd-vram-cap=dmem --overwrite >> "$LOG" || die "cannot label node $n"; done
+  # label the capable nodes first, then unlabel the rest, so a node that stays capable never loses its fractiond.
+  # T-225: with the exact VRAM per GPU in MiB (the smallest VRAM region in dmem.capacity): KAI's binder sizes the GPU
+  # memory annotations from it, which fractiond turns into dmem.max (AMD's own label is rounded: 45G for 46,064 MiB)
+  for n in $hard; do
+    mib=$(amd_node_run "$n" "cat /sys/fs/cgroup/dmem.capacity" | awk '$1 ~ /^drm\/.*\/vram$/ {print int($2 / 1048576)}' | sort -n | head -1)
+    [ -n "$mib" ] && [ "$mib" -gt 0 ] || die "cannot read the VRAM size of $n (cat /sys/fs/cgroup/dmem.capacity on it)"
+    kc label node "$n" oif.ai/amd-vram-cap=dmem "$AMD_VRAM_MIB_LABEL=$mib" --overwrite >> "$LOG" || die "cannot label node $n"
+  done
   for n in $(kc get nodes -l oif.ai/amd-vram-cap -o name | sed 's|^node/||'); do
-    [[ " $hard " == *" $n "* ]] || kc label node "$n" oif.ai/amd-vram-cap- >> "$LOG" || die "cannot unlabel node $n"
+    [[ " $hard " == *" $n "* ]] || kc label node "$n" oif.ai/amd-vram-cap- "$AMD_VRAM_MIB_LABEL-" >> "$LOG" || die "cannot unlabel node $n"
   done
   if [ -z "$hard" ]; then
     kc -n oif-system delete daemonset oif-fractiond --ignore-not-found >> "$LOG" 2>&1
@@ -136,7 +143,7 @@ amd_vram_cap_off() {   # no cap: fractiond and its node labels removed (pods kee
   local n
   kc -n oif-system delete daemonset oif-fractiond --ignore-not-found --wait=true >> "$LOG" 2>&1 || true
   for n in $(kc get nodes -l oif.ai/amd-vram-cap -o name 2>/dev/null | sed 's|^node/||'); do
-    kc label node "$n" oif.ai/amd-vram-cap- >> "$LOG" 2>&1 || true
+    kc label node "$n" oif.ai/amd-vram-cap- "$AMD_VRAM_MIB_LABEL-" >> "$LOG" 2>&1 || true
   done
 }
 amd_fractions_build() {   # tag: build the four images once per tag (Job -> tarballs -> containerd on this node)
@@ -168,8 +175,10 @@ amd_fractions_build() {   # tag: build the four images once per tag (Job -> tarb
   wait_for "AMD GPU fractions build finished" 14400 15 bash -c \
     "kubectl --kubeconfig $KCFG -n oif-build get job amd-fractions-build -o jsonpath='{.status.conditions[*].type}' | grep -qE 'Complete|Failed'" || true
   kc -n oif-build logs job/amd-fractions-build 2>&1 | grep -E '^(==|ok|FAIL|---)' | sed 's/^/    /' | tee -a "$TLOG"
-  [ "$(kc -n oif-build get job amd-fractions-build -o jsonpath='{.status.succeeded}')" = 1 ] \
-    || die "AMD GPU fractions build failed (kubectl -n oif-build logs job/amd-fractions-build)"
+  if [ "$(kc -n oif-build get job amd-fractions-build -o jsonpath='{.status.succeeded}')" != 1 ]; then
+    kc -n oif-build logs job/amd-fractions-build --tail=30 2>&1 | sed 's/^/    | /' | tee -a "$TLOG"   # the error line too
+    die "AMD GPU fractions build failed (kubectl -n oif-build logs job/amd-fractions-build, kept for 1 h)"
+  fi
   for c in $KAI_COMPONENTS; do amd_fractions_import "kai-$c" "$KAI_PATCH_REGISTRY/$c:$tag"; done
   amd_fractions_import oif-amd-share "$AMD_SHARE_IMAGE"
   amd_fractions_import oif-fractiond "$FRACTIOND_IMAGE"
