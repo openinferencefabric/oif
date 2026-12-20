@@ -106,3 +106,7 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
 - B-2 result (2026-11-22, A6000): the same TTFT gap on CUDA (chat c=32: vLLM 90 vs Dynamo 36 ms), same output-path
   cost as on the W7900 (37 vs 39 ms at chat c=16). The owner's ROCm-only hypothesis is not supported; the message is for
   vLLM (default single API process), not AMD. GDM opens the NVIDIA GPU on this node: stop it for benchmarks.
+- T-146 R7 (2026-12-20, Run:ai 3.0.20): a pod created with kubectl in a Run:ai project gets node affinity from the
+  project's effective default node pools (the department's order); a cluster-scope workload policy's
+  `defaults.nodePools` does not reach it, only UI/CLI/API submissions. The policy API wants `meta.name` on PUT; a
+  distributed policy keeps its node pools per role (`master`, `worker`). Deleting a Run:ai project leaves its namespace.
