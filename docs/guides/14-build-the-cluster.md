@@ -92,7 +92,7 @@ Each line is a stage (`sudo ./oif status` lists them). A stage that finished is 
 | runai-ha | two copies of every Run:ai service, spread over the control-plane nodes |
 | runai-fractions | GPU fractions on NVIDIA nodes with driver 615 |
 | runai-verify | the cluster reports Connected; Run:ai sees every node and GPU |
-| runai-pools, one-vendor | a node pool per GPU vendor (`nvidia`, `amd`, and `default` for the control-plane nodes); workloads without a pool try the GPU pools first; a pod may not ask for both vendors |
+| runai-pools, one-vendor | a node pool per GPU vendor (`nvidia`, `amd`, and `default` for the control-plane nodes); workloads without a pool try the GPU pools first (departments' order and Run:ai's cluster policies); a pod may not ask for both vendors |
 | runai-admin | your administrator account from `.env` |
 | runai-patches | oif's patches to Run:ai, built from source: AMD GPUs counted, the AMD logo for ROCm workloads, the New cluster page note |
 | runai-quota, amd-quota, vendor-quota | test projects `team-a`, `team-b`, `team-c` prove that quotas hold for both vendors |

@@ -7,7 +7,7 @@ Steps T-125, T-129 and T-140 (ADR-032). T-125 tested on the lab cluster (guide 1
 
 On a cluster whose GPU servers each have one vendor (guide 10: pools `nvidia` and `amd`):
 
-- A workload submitted **without choosing a node pool** lands where a GPU exists. oif sets every Run:ai department's default node pools to the GPU pools first, then `default` (`nvidia, amd, default` on the lab); projects without their own order inherit it. Before, they inherited `default` only, which has no GPU, and a UI workload waited there forever.
+- A workload submitted **without choosing a node pool** lands where a GPU exists. oif sets every Run:ai department's default node pools to the GPU pools first, then `default` (`nvidia, amd, default` on the lab); projects without their own order inherit it. Before, they inherited `default` only, which has no GPU, and a UI workload waited there forever. Since T-146 R7 the same order is also the default of each workload type's cluster-scope **policy** (workspaces, trainings, inferences, distributed, distributed inferences), as Run:ai advised in [run-ai#3945](https://github.com/dsx-ai-factory/run-ai/issues/3945): UI, CLI and API submissions get it in departments created after install too. Pods created with kubectl (a Job, a DynamoGraphDeployment) do not read policies; they follow the department's order, so oif sets both. A **department added after install** needs stage one-vendor again for its kubectl pods (Troubleshooting).
 - A **multi-pod workload runs in one pool**: KAI schedules all pods of a workload as one PodGroup, bound to one node pool, so a job never spreads over the NVIDIA and the AMD node.
 - A **pod asking for NVIDIA and AMD GPUs at once is refused** when it is created (a Kubernetes ValidatingAdmissionPolicy, `oif-one-gpu-vendor`), instead of waiting for a node that cannot exist.
 - A **pod asking for one vendor's GPU stays with that vendor** (T-129). KAI counts every GPU alike, so a pod asking for `nvidia.com/gpu` (the Run:ai form's "GPU devices 1") whose NVIDIA quota was full could be placed on the AMD GPU in pool `amd`, where it cannot start (UI test UI-10b). oif's webhook `oif-vendor-pool` pins such a pod to its vendor's pool (label `runai/node-pool`, node selector `oif.ai/gpu-vendor`): it waits on its own quota instead.
@@ -65,6 +65,11 @@ sudo tests/lab/t140-vendor-size.sh --dynamo   # also the half-GPU Dynamo sample 
    ```text
    == stage: one-vendor
        department default default node pools nvidia,amd,default
+       workspaces policy default node pools nvidia,amd,default
+       trainings policy default node pools nvidia,amd,default
+       inferences policy default node pools nvidia,amd,default
+       distributed-inferences policy default node pools nvidia,amd,default
+       distributed policy default node pools nvidia,amd,default
      [ok] workloads without node pools try: nvidia, amd, default
    validatingadmissionpolicy.admissionregistration.k8s.io/oif-one-gpu-vendor created
    validatingadmissionpolicybinding.admissionregistration.k8s.io/oif-one-gpu-vendor created
@@ -105,6 +110,12 @@ sudo tests/lab/t123-runai.sh
 T-125 one job, one vendor
         default nvidia,amd,default
   PASS  every department's default node pools are nvidia,amd,default
+        workspaces nvidia,amd,default
+        trainings nvidia,amd,default
+        inferences nvidia,amd,default
+        distributed-inferences nvidia,amd,default
+        distributed nvidia,amd,default nvidia,amd,default
+  PASS  every workload type's cluster policy defaults to node pools nvidia,amd,default (T-146 R7)
         job pods running on: gpu-nvidia gpu-nvidia
   PASS  a 2-pod Job without a node pool runs both pods on the NVIDIA node (gpu-nvidia)
   PASS  the Job is one PodGroup in pool nvidia
@@ -137,6 +148,7 @@ Nothing on the hosts but one image; cluster changes:
 | Change | Reversed by uninstall |
 | --- | --- |
 | Run:ai departments' default node pools (`nvidia, amd, default`) | goes with Run:ai |
+| T-146 R7: default node pools in each workload type's cluster-scope Run:ai policy (`oif-default-node-pools` when oif creates it; an existing policy keeps its name and other settings) | goes with Run:ai |
 | ValidatingAdmissionPolicy and binding `oif-one-gpu-vendor` | goes with the cluster (`kubeadm reset`) |
 | T-129, with both vendors: namespace `oif-vendor-pool` (webhook Deployment, Service, TLS secret), MutatingWebhookConfiguration `oif-vendor-pool`, ClusterRole and binding `oif-vendor-pool`, ValidatingAdmissionPolicy and binding `oif-vendor-agnostic-gpu` | go with the cluster; removed by the install when the cluster has one GPU vendor |
 | T-129: image `oif.local/oif/oif-vendor-pool` in containerd on every node; certificate `vendor-pool.crt` and key in oif's PKI folder | go with containerd's data and oif's state folder |
@@ -146,6 +158,7 @@ Nothing on the hosts but one image; cluster changes:
 | Symptom | Cause and fix |
 | --- | --- |
 | A workload without a pool still waits in `default` (`No node in the default node-pool has GPU resources`) | Its project has its own order, which wins over the department's: set the GPU pools first on the project (`PUT /api/v1/org-unit/projects/<id>` with `"defaultNodePools": ["nvidia", "amd", "default"]` and the project's `resources`, no `name`), or pick the pool in the form's **Nodes** section. A workload submitted before T-125 keeps the order it was created with: submit it again. |
+| A department created after install: its UI workloads get the GPU pools, but its kubectl pods (Job, DynamoGraphDeployment) wait in `default` | Expected (T-146 R7): kubectl pods follow the department's order, which Run:ai does not take from the cluster policy. Run the stage again: `sudo rm /var/lib/oif/done/one-vendor && sudo ./oif install`, or label the workload `runai/node-pool: nvidia` (or `amd`). |
 | `pods "..." is forbidden: ValidatingAdmissionPolicy 'oif-one-gpu-vendor'` | Expected: one pod asked for `nvidia.com/gpu` and `amd.com/gpu`. Split it into one workload per vendor. |
 | `ValidatingAdmissionPolicy 'oif-vendor-agnostic-gpu' ... choose one GPU vendor` | Expected: a GPU fraction whose pools allow NVIDIA and AMD. Keep one pool in the form's **Nodes**, label the pod or its workload `runai/node-pool: nvidia` (or `amd`), or use an oif template. |
 | An NVIDIA workload waits on quota while the AMD GPU is free | Expected since T-129: it no longer moves to the other vendor's GPU, where it could not start. Free NVIDIA quota or give the project more. |

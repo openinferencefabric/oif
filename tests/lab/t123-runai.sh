@@ -70,6 +70,9 @@ echo "T-125 one job, one vendor"
 ORDER=$(gpu_pool_order | tr ' ' ',')
 DEPTS=$(runai_api departments); sed 's/^/        /' <<< "$DEPTS"
 check "every department's default node pools are $ORDER" bash -c "[ -n '$DEPTS' ] && ! grep -v ' $ORDER\$' <<< '$DEPTS' | grep -q ."
+POLICIES=$(runai_api pool-policies); sed 's/^/        /' <<< "$POLICIES"
+check "every workload type's cluster policy defaults to node pools $ORDER (T-146 R7)" bash -c \
+  "[ \"\$(wc -l <<< '$POLICIES')\" = 5 ] && ! grep -vE '^[a-z-]+( $ORDER)+\$' <<< '$POLICIES' | grep -q ."
 kc -n "$NS" delete job t125-two-pods --ignore-not-found --wait=true >/dev/null 2>&1
 render "$OIF_HOME/tests/lab/t125-job.yaml" | kc apply -f - >/dev/null
 JOBSEL="-n $NS get pods -l app.kubernetes.io/part-of=oif-t125"
