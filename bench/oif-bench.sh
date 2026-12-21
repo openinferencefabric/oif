@@ -505,6 +505,33 @@ wait_ready() {
     sleep 3
   done; return 1
 }
+# seconds AIPerf waits, after the measurement window closes, for requests still in
+# flight before it cancels them - and a cancelled request takes its whole point with
+# it, because AIPerf exports nothing when none finished.
+#
+# This was the constant 60, and campaign 10916 is what a constant costs: at
+# decode:1024 c=32 one generation outlived DUR+60, every request was cancelled, and
+# the run recorded no data for the point while the console still read "6 points, 6
+# medians". Only the HTML report's "Points with failed runs or request errors: 1"
+# said otherwise.
+#
+# The quantity to cover is the slowest single request: osl tokens at whatever decode
+# rate one stream gets while c of them share the GPU, plus the time to first token
+# under that queueing. Neither is known before the run, so both are floors -
+# deliberately pessimistic ones, because the two errors are not symmetric. Too
+# generous costs seconds on a point that was going to finish anyway, since this is a
+# CAP and not a sleep: AIPerf proceeds the moment the last request lands. Too tight
+# costs the entire point, and silently.
+#
+# The 4 tok/s floor is roughly a quarter of the per-stream decode rate 10916 actually
+# saw at c=32 on a 120B checkpoint. It is meant to be absurd for a healthy run.
+grace_s() {  # osl concurrency
+  local osl=$1 c=$2 g
+  [ -n "${BENCH_GRACE_S:-}" ] && { echo "$BENCH_GRACE_S"; return; }
+  g=$(( osl / ${BENCH_MIN_DECODE_TPS:-4} + c * 2 + 60 ))
+  [ "$g" -gt "${BENCH_GRACE_MAX_S:-1800}" ] && g=${BENCH_GRACE_MAX_S:-1800}
+  echo "$g"
+}
 junction() {  # hottest sensor: AMD hotspot (temp2), else edge; NVIDIA reports one GPU temperature
   local v; [ "$VENDOR" = NVIDIA ] && { v=$(nv temperature.gpu); echo "${v:-0}"; return; }
   v=$(rd "$hw/temp2_input"); [ -n "$v" ] || v=$(rd "$hw/temp1_input"); echo $(( ${v:-0} / 1000 )); }
@@ -754,7 +781,7 @@ for rep in $(seq "$REPEATS"); do
           if [ -n "$AIPERF_PY" ]; then aprun=("$OUT/aiperf-venv/bin/aiperf") ; art="$OUT/$dir"
           else aprun=(rt_oneshot "$first" "$OUT:/out" /out/aiperf-venv/bin/aiperf) ; art="/out/$dir"; fi
           "${aprun[@]}" profile             --model "$model" --url "http://127.0.0.1:$PORT" --endpoint-type chat --streaming \
-            --concurrency "$c" --benchmark-duration "$DUR" --benchmark-grace-period 60 \
+            --concurrency "$c" --benchmark-duration "$DUR" --benchmark-grace-period "$(grace_s "$osl" "$c")" \
             --num-dataset-entries "$entries" --warmup-request-count $(( c > 4 ? c : 4 )) \
             --isl "$isl" --isl-stddev 0 --osl "$osl" --osl-stddev 0 --extra-inputs ignore_eos:true \
             --random-seed 42 --artifact-dir "$art" > "$OUT/$dir/console.txt" 2>&1

@@ -368,3 +368,17 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   same move as `judge_label` (comparability is a claim about *which* judge) and as the floor warning. And
   the task that could not run is `unsupported` with a reason, never `passed: false`: the constructor
   raises on that combination, because scoring it zero blames the model for a property of our cluster.
+
+- **2026-12-21, a constant cannot bound a quantity that grows.** The AIPerf grace period - how long it
+  waits, once the measurement window closes, for requests still in flight before cancelling them - was
+  the literal `60`. Campaign 10916 lost its `decode c=32` point to it: one 1024-token generation outlived
+  `DUR + 60`, all 32 requests were cancelled, and AIPerf exported nothing. The run recorded no data while
+  the console still printed "6 points, 6 medians"; only the HTML report's "Points with failed runs or
+  request errors: 1" disagreed. This is the readiness-cap lesson of 2026-12-16 in a second place, and the
+  same asymmetry decides it: the grace period is a **cap, not a sleep** - AIPerf proceeds the moment the
+  last request lands - so being generous costs seconds on a point that was fine, and being tight costs
+  the whole point, silently. `grace_s()` now sizes it from `osl` and concurrency against a deliberately
+  pessimistic per-stream decode floor (4 tok/s, about a quarter of what 10916 actually saw). The lesson
+  worth keeping is not the formula: it is that **two constants had already been found too small in the
+  same suite**, and nobody went looking for the third. The remaining ones are worth an audit before a
+  campaign, not after.
