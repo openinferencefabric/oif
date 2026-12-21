@@ -47,7 +47,7 @@ usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 cmd=run; case ${1:-} in run) shift ;; quality) cmd=quality; shift ;; report) cmd=report; shift ;; gpus) exec python3 "$HERE/gpus.py" ;; help|-h|--help) usage; exit 0 ;; esac
 if [ $cmd = report ]; then [ -d "${1:-}" ] || die "report needs a result directory"; exec python3 "$HERE/report.py" "$1"; fi
 
-GPU_SEL=""; MODELS=""; TRACE=0; DEFAULT_MODELS="Qwen/Qwen3-0.6B Qwen/Qwen3-8B"; STACKS="vllm dynamo-vllm sglang dynamo-sglang"; PROFILE=full; REPEATS=""
+GPU_SEL=""; MODELS=""; TRACE=0; DEFAULT_MODELS="Qwen/Qwen3-0.6B Qwen/Qwen3-8B"; STACKS="vllm dynamo-vllm sglang dynamo-sglang"; STACKS_SET=0; PROFILE=full; REPEATS=""
 RUNTIME=${BENCH_RUNTIME:-auto}   # auto | podman | docker | apptainer
 # /var/tmp is NODE-LOCAL. Under a batch scheduler the results are written on
 # the compute node and vanish with the allocation, so the destination has to be
@@ -100,7 +100,7 @@ SGLANG_ARGS="$SGLANG_ARGS $SGLANG_EXTRA"
 if [ "${BENCH_PREFIX_CACHE:-on}" = off ]; then VLLM_ARGS+=" --no-enable-prefix-caching"; SGLANG_ARGS+=" --disable-radix-cache"; fi
 
 while [ $# -gt 0 ]; do case $1 in
-  --profile) PROFILE=$2; shift 2 ;; --models) MODELS=$2; shift 2 ;; --stacks) STACKS=$2; shift 2 ;;
+  --profile) PROFILE=$2; shift 2 ;; --models) MODELS=$2; shift 2 ;; --stacks) STACKS=$2; STACKS_SET=1; shift 2 ;;
   --runtime) RUNTIME=$2; shift 2 ;;
   --repeats) REPEATS=$2; shift 2 ;; --out) OUT=$2; shift 2 ;; --gpu) GPU_SEL=$2; shift 2 ;; --trace) TRACE=1; shift ;;
   *) die "unknown option $1 (oif bench help)" ;; esac; done
@@ -134,7 +134,7 @@ image_of() { case $VENDOR:$1 in  # VENDOR is set once the GPU is chosen
   AMD:vllm|AMD:vllm-api4|AMD:vllm-rs) echo "${BENCH_VLLM_IMAGE:-}" ;; AMD:dynamo-vllm) echo "${DYNAMO_ROCM_IMAGE:-}" ;;
   AMD:sglang) echo "${BENCH_SGLANG_IMAGE:-}" ;; AMD:dynamo-sglang) echo "${DYNAMO_SGLANG_ROCM_IMAGE:-}" ;;
   NVIDIA:vllm|NVIDIA:vllm-api4|NVIDIA:vllm-rs) echo "${BENCH_VLLM_CUDA_IMAGE:-}" ;; NVIDIA:dynamo-vllm) echo "${DYNAMO_CUDA_IMAGE:-}" ;;
-  NVIDIA:sglang|NVIDIA:dynamo-sglang) echo "" ;;
+  NVIDIA:sglang) echo "${BENCH_SGLANG_CUDA_IMAGE:-}" ;; NVIDIA:dynamo-sglang) echo "${DYNAMO_SGLANG_CUDA_IMAGE:-}" ;;
   *) die "unknown stack $1" ;; esac; }
 
 # ---------------------------------------------------------------- preflight
@@ -222,9 +222,18 @@ gpu=$(field "$G" sysfs); GPU_NAME=$(field "$G" name); VENDOR=$(field "$G" vendor
 CARD=/dev/dri/$(field "$G" card); DEVNODE=$(field "$G" dev)   # DEVNODE: held open only by the GPU's users
 hw=$(ls -d "$gpu"/hwmon/hwmon* 2>/dev/null | head -1)
 say "GPU: $GPU_NAME ($VENDOR) at $(field "$G" pci), $(field "$G" vram_gib) GiB ($DEVNODE)"
-use=""; for s in $STACKS; do
-  if [ -n "$(image_of "$s")" ]; then use="$use $s"; else echo "   skip $s: no $VENDOR image pinned in versions.env"; fi
+# A stack with no image for this vendor is SKIPPED when the list is the default -
+# dynamo-sglang has no ROCm image until T-212 builds one, and a default run should
+# not die for it. It is FATAL when --stacks named it: the caller asked for that
+# stack by name, and dropping it leaves one line of preflight standing between them
+# and a campaign that measured something other than what they asked for.
+use=""; missing=""
+for s in $STACKS; do
+  if [ -n "$(image_of "$s")" ]; then use="$use $s"; else missing="$missing $s"; echo "   skip $s: no $VENDOR image pinned in versions.env"; fi
 done
+if [ "$STACKS_SET" = 1 ] && [ -n "$missing" ]; then
+  die "--stacks asked for$missing, and this run has no $VENDOR image for$missing. Pin one in versions.env or drop it from --stacks; it will not be run silently."
+fi
 STACKS=${use# }; [ -n "$STACKS" ] || die "no stack to run"
 # Is anything else on this GPU?
 #
