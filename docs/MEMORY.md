@@ -106,3 +106,265 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
 - B-2 result (2026-11-22, A6000): the same TTFT gap on CUDA (chat c=32: vLLM 90 vs Dynamo 36 ms), same output-path
   cost as on the W7900 (37 vs 39 ms at chat c=16). The owner's ROCm-only hypothesis is not supported; the message is for
   vLLM (default single API process), not AMD. GDM opens the NVIDIA GPU on this node: stop it for benchmarks.
+- B-8 (2026-12-09): the AMD FAE clusters have no docker, no podman, and **no `/etc/subuid` entries**, so rootless
+  podman cannot work even if installed. That single fact, not anything in this repo, is what blocks Terminal-Bench
+  2.1, DeepSWE v1.1, NL2Repo and Agents' Last Exam (one Docker image per task, Harbor harness). AutomationBench
+  drives live SaaS APIs and is unreachable from an allocation besides. Unblocking them is an administrator request
+  to AMD for subuid/subgid ranges. What the nodes do have is `bwrap` 0.6.3 and unprivileged user namespaces
+  (`max_user_namespaces` 1543365), which is enough for a real sandbox: `--unshare-all` drops the network namespace
+  outright. Two bwrap details cost a cycle each: the scratch mount point cannot be created inside a read-only bind
+  (`--dir /work` fails; put it under the private tmpfs), and the sandboxed process sees the script at its *inside*
+  path, so handing it the host path reads as "the model's code failed".
+- B-8 (2026-12-09): the sandbox selftest earned its keep immediately. Its first version tested for the *absence* of
+  a success marker ("REACHED" not in stdout), so when bwrap failed to start, four of seven checks reported pass
+  having executed nothing. Every predicate now asserts something the sandboxed process actually printed. Same class
+  of defect as collect.py reporting one benchmark's score under another's name: the result looks right.
+- B-8 (2026-12-09): scoring methods are ported, never reimplemented. SciCode's test split holds back
+  `ground_truth_code` but the **dev split carries it**, which gives a harness check no model is needed for:
+  upstream's own solutions score 48/50 through this harness. The two failures are upstream gold-vs-reference
+  mismatches (78.3 shape (10001,2) vs stored (2,2) on all three tests; 70.8 one assertion of four); running either
+  step without its predecessors fails with NameError instead, which is what proves the cumulative assembly works.
+  48/50 is the gold baseline - lower means a harness regression, higher means the data moved. 96 of the test cases
+  import `cmp_tuple_or_list`/`are_dicts_close` from `scicode.compare.cmp`, vendored verbatim and registered in
+  `sys.modules` (the sandbox runs with `-I`, so cwd is not importable).
+- B-8 (2026-12-09): `ifbench` is **not on PyPI** despite its README saying `pip install ifbench` (checked: 404);
+  install from git at a pinned commit. It ships 83 verifiers - 25 classic IFEval plus 58 OOD - so IFEval and
+  IFBench can both appear in one report, each labelled as itself. AA-LCR v1.1 is LLM-judged (published numbers use
+  GPT-5.6 Luna medium); with no network for an external judge the model grades itself, and that result is labelled
+  not comparable rather than published as an AA-LCR score.
+- B-5 (2026-12-09, campaign 10753, MI350P NVFP4): NVFP4 serves once AITER's JIT has a writable package dir - full
+  perf sweep, 6/6 points, 0 errors, prefix_hit 0%. The quality half found two defects. lm-eval needs the **`[api]`
+  extra** (tenacity is not a base dependency): all three scored tasks died at the first request after a full server
+  start-up. And `text_of` returned the model's chain of thought: the vision probe reported a broken vision tower
+  having been told "the user wants to identify the dominant ", and the chat probe *passed* on text equally not an
+  answer. Reasoning traces are now stripped (`reasoning_content`, `<think>` spans, unterminated spans → no answer),
+  and the probe budgets went from 8-48 tokens to 1024, because a reasoning model spends 8 tokens thinking.
+- B-8 (2026-12-09, campaign 10758): **a reasoning model needs the engine to split thinking from answer, or every
+  text-scored benchmark measures the thinking.** Nemotron 3.5 emits its chain of thought as plain `content` - no
+  `<think>` tags, no `reasoning_content` - so nothing downstream can strip it. GSM8K scored **0.162 strict** for a
+  120B model, and the chat and vision probes matched on "the user wants to identify the dominant ...". That is a
+  serving artefact, not an NVFP4 quality result, and it would have been published as one. vLLM's own recipe for this
+  checkpoint (recipes.vllm.ai) gives the missing args: `--reasoning-parser nemotron_v3` and, for the `tools` probe's
+  400, `--enable-auto-tool-choice --tool-call-parser qwen3_coder`. Parser names are per model and per backend
+  (vLLM `nemotron_v3` is `nemotron-v3` in TensorRT-LLM, `nemotron_3` in SGLang): check the recipe, never assume.
+  Recorded in bench/profiles/quality-suite.env. Rule to carry: an implausibly low score on a standard benchmark is
+  a harness or serving bug until proven otherwise - 0.16 on GSM8K is not a quantisation story.
+- B-8 (2026-12-09): two precedence traps in `oif bench`, both found by a wasted allocation. A profile is sourced
+  *after* the environment, so a plain `BENCH_QUALITY_LIMIT=0` in the profile silently overrode the operator's
+  `BENCH_QUALITY_LIMIT=20`; the quality profiles now use `${VAR:-...}` so the environment wins. And
+  `QTASKS=${BENCH_QUALITY_TASKS:-gsm8k}` treated a deliberately empty task list as "unset", so a suites-only profile
+  spent its allocation on an unasked-for 1319-sample GSM8K - `-` not `:-` when empty is a meaningful value.
+- Cluster habits (2026-12-09): the MI350P partition is 5 nodes and genuinely contended - 10777 queued behind seven
+  jobs with an estimated start an hour out, after three runs that started immediately. Long-lived ssh through the
+  jump host is reset after roughly 20-30 minutes idle, so a multi-hour `sleep`-poll over the relay always dies;
+  poll in short bounded windows instead. A Windows checkout can hand the cluster CRLF scripts and a shebang then
+  fails as `/usr/bin/env: 'bash\r': No such file or directory`, naming neither file nor cause - stage.sh now strips
+  CR on arrival.
+- B-8 (2026-12-09, campaign 10749): **a run that produced nothing exited 0.** All three vLLM start-ups died on the
+  AITER JIT defect, results.jsonl held three `"ready_s": null` rows and no points, report.py printed "report: 0
+  points" - and the script returned 0, so Slurm recorded "performance finished rc=0" and COMPLETED. Twenty-two
+  minutes of allocation filed as a success. Exit status is what a scheduler, a CI step and the next script read, and
+  a well-formed results file with nothing in it is not a result. `collect.py --verdict DIR` now judges both halves
+  (points, scores or probes = success; otherwise exit 1 naming the failed start-ups). Checked against the real run
+  directories: it flips 10749/perf and 10753/quality (whose three tasks all died on tenacity and which had also
+  been reporting success) and leaves 10753/perf and 10758/quality alone. Third instance today of one defect class -
+  a missing dataset scored as zero, a selftest passing because nothing ran, a failed run exiting 0 - all of them
+  invisible downstream because the output was well formed.
+- B-8 (2026-12-09, campaign 10777): **the first full suite run, and two of three suites reported failures as
+  scores.** The campaign completed, both halves returned rc=0, the report said "2/2 benchmarks scored", and the
+  perf half is sound (6/6 points, 69.4 tok/s at c=1 up to 377.5 at c=32, 0 errors). The quality half was not.
+  *AA-LCR scored accuracy 0.0 on ten items, every one of which was an HTTP 400:* the server is started with
+  `--max-model-len 8192` and AA-LCR's document sets average ~100k tokens, so no prompt ever reached the model.
+  aalcr.py's own docstring predicted exactly this ("a 100k-token prompt against a model served with a 4k context
+  window fails as a serving-configuration error, which is worth finding") and the code then buried it as a zero.
+  Fixed in three places: `BENCH_CTX` (profile `quality-suite` sets 131072, and oif-bench.sh rebuilds the engine
+  argument after the profile is sourced, since the profile is read *after* the defaults are built); suite.py
+  refuses to record a score when `errors >= generations`, writing rc=1 and the first error instead; a partial
+  failure still scores but prints that the number is a floor and by how much. *IFBench scored 0.7 with 2 of 10
+  generations "truncated inside the reasoning span":* a reasoning model spends its budget thinking before it
+  answers, and a cut-off answer scores as an instruction it failed to follow. `BENCH_SUITE_MAX_TOKENS` (16384 in
+  the profile) now threads through `suite.py --max-tokens` to all three suites. *SciCode did not run at all:* the
+  sandbox selftest failed 0/7 with "bwrap: Creating new namespace failed: Resource temporarily unavailable" on
+  turin003 - but the identical bwrap command, minimal and full, succeeds in a batch step on turin004 (probe job
+  10796: max_user_namespaces 3091514, no pids controller, RLIMIT_NPROC 1.5M, `unshare --user` rc=0). So it is not
+  policy; EAGAIN is a count being exhausted while the engine is loaded, and the campaign log recorded none of the
+  counters. `sandbox.py` now prints them on any selftest failure rather than making the next person spend another
+  allocation learning nothing. Fifth and sixth instances of the same defect class in two days - a failure that is
+  invisible downstream because the output is well formed.
+- B-8 (2026-12-10, campaign 10799): **the client's environment stopped at the client.** `stage.sh` forwarded
+  settings to the cluster only through `OIF_AMD_ENV`; the ordinary form, `VLLM_EXTRA=... ./stage.sh run campaign`,
+  puts them in stage.sh's own environment on the laptop, where they died. Both halves started vLLM without
+  `--trust-remote-code` and the engine failed at config load with `'NemotronH_Omni_Reasoning_V3_Config' object has
+  no attribute 'vit_hidden_size'. Did you mean: 'vision_hidden_size'?` - an error naming neither the missing flag
+  nor the hop that dropped it. stage.sh now forwards MINUTES, PART, TP, CTX, PORT, GPU_PCI, VLLM_EXTRA,
+  SGLANG_EXTRA and every BENCH_* that is set, prints what it forwards, and lets an explicit OIF_AMD_ENV win;
+  tests/unit/test_bench_stage.sh covers all four cases. Two things did work: `BENCH_CTX` reached the quality half
+  as 131072 from the profile, and `collect.py --verdict` returned rc=1 on both halves instead of filing four empty
+  hours as COMPLETED - which is the whole reason the cause was visible at all.
+- B-8 (2026-12-10, campaign 10805): **the first run where every suite produced a real number, and the remaining
+  limits are the harness's, not the model's.** Engine args crossed both hops (`trust_remote_code: True`,
+  `max_model_len: 131072`, both parsers), functionality 6/6 with a ~78570-token long-context probe instead of
+  ~4860, perf 6/6 points, both halves rc=0, 3h27m on turin005. AA-LCR went from a fabricated 0.0 to **0.3** -
+  the HTTP 400s are gone, so the BENCH_CTX fix is confirmed - but 4 of 10 items now hit the 600s per-request
+  timeout, which counts as a wrong answer, so 0.3 is a floor over 6 valid items. `BENCH_SUITE_TIMEOUT_S` (1800 in
+  the profile) exists for that, and oif-bench.sh exports it into the child because a profile sets a shell
+  variable and common.py reads os.environ. IFBench stayed at 0.7 with the *same* 2 of 10 items truncated inside
+  the reasoning span at 16384 tokens, so that model's worst case needs more than four times its typical budget;
+  the profile now asks for 32768. SciCode failed 0/7 again, and the diagnostic earned its place: every counter is
+  ruled out (all five namespace limits ~3.09M, 4803 processes, RLIMIT_NPROC 1.5M), so EAGAIN is not exhaustion of
+  anything measurable. sandbox.py now also asks bwrap for one namespace at a time on failure - user, pid, net,
+  ipc, uts, cgroup, then all - because the next question is which namespace refuses, not how much is left. All
+  seven pass on an idle login node, which is why it has to run inside the job.
+- B-8 (2026-12-10, campaign 10880): **SciCode's sandbox failure, after four campaigns, is ours and not the
+  cluster's.** The per-namespace bisect added after 10805 settled it by refuting the question it was built to
+  answer: inside the failing job, all seven bwrap invocations - user, pid, net, ipc, uts, cgroup and
+  `--unshare-all` - returned rc=0 seconds *after* all seven selftest checks had failed with "Creating new
+  namespace failed: Resource temporarily unavailable". The namespaces were never refused. The difference is in
+  the arguments: `Sandbox.run` passed `preexec_fn=self._limits`, and `_limits` set `RLIMIT_NPROC` to 256.
+  RLIMIT_NPROC is counted per real UID across the whole machine, not per process tree, so capping it at 256 and
+  then letting bwrap `clone()` the namespaces makes that clone return EAGAIN whenever the UID already owns more
+  than 256 processes. That is what a loaded compute node looks like under a running vLLM server, and it is
+  exactly why the identical command passed on an idle turin004 (probe 10796) and why a bare bwrap passed on the
+  failing node. Two hypotheses died on the way and both are worth remembering: it was not namespace exhaustion
+  (every counter ~3.09M) and it was not a policy refusal (every unshare flag works). The cap now lives inside
+  the sandbox - `/bin/sh -c 'ulimit -u N; exec "$@"'` after the bwrap flags - where the user namespace gives the
+  UID a fresh count and the limit actually bounds a fork bomb, which is what it was for. The lesson that
+  generalises: **a diagnostic that does not reproduce the caller's conditions can rule out the truth.** The
+  bisect ran bwrap through `subprocess.run` with no preexec, so it could never have failed.
+
+- **2026-12-11, campaign 10916: the sandbox fix holds, and a floor is not an excuse.** Selftest 7/7 with the
+  engine already serving on the node, so the pass came from the loaded condition that produced the failure
+  rather than from an idle node - which matters, because an idle node is exactly what masked the bug for four
+  campaigns. SciCode scored 0.2 main-problem / 0.2881 sub-problem over 59 sub-problems. Two things the numbers
+  say that the scores do not: raising `BENCH_SUITE_MAX_TOKENS` is now ruled out as the IFBench fix - the **same
+  two of ten** items truncate at 4096, 16384 and 32768, and an 8x budget that moves nothing is not a budget
+  problem - and `BENCH_SUITE_TIMEOUT_S=1800` did not reduce AA-LCR's timeout count below the four it had at
+  600s, so that setting was raised on the same mistaken reading. Both were changed because a number looked
+  wrong, not because the mechanism was understood; the suite's own principle applies to its own settings.
+  Budget note: 10880 spent ~2h of an 8h wall on four AA-LCR generations that produced nothing, which is why
+  10916 runs at `MINUTES=2880`.
+
+- **2026-12-12, campaign 10916 finished: the measurement window is shorter than the measurement.** `decode`
+  at c=32 (OSL 1024) returned no number at all, and the engine was not at fault: the warmup phase completed
+  32/32 requests with 0 errors in 89.7s immediately before. The profiling window is `BENCH_DURATION_S` plus
+  `--benchmark-grace-period 60`, and that 60 is a **constant in bench/oif-bench.sh**, not derived from the
+  workload. At the `quick` profile that is a 90s window for a generation that takes ~90s, so AIPerf sent 32,
+  completed 0, cancelled 32 and exported nothing. The general shape: **a fixed grace period is a bet that
+  request latency is bounded, and concurrency x output length is exactly what unbounds it.** The `full`
+  profile is not safe either - 60s duration, concurrency to 64 - so the comparable run would lose its top
+  decode points, and would lose them silently enough to look like a hardware limit. Size the window from
+  ISL/OSL and concurrency. Second note: the HTML report is honest here ("Points with failed runs or request
+  errors: 1"); only the console line, "6 points, 6 medians", reads as six medians when one group has none -
+  it counts aggregate rows, not scored ones. Third: four campaigns have now returned IFBench 0.7 and AA-LCR
+  0.3 on the same checkpoint, which is a reproducibility result worth having - and a reminder that all four
+  were NVFP4. The FP8 half of the precision comparison, the reason the suite exists, has still never run.
+
+- **2026-12-12, the blocker we were waiting on was the wrong one.** Four benchmark suites sat in `BLOCKED`
+  for weeks behind "no /etc/subuid, so rootless podman cannot be built", and an administrator request to
+  AMD was the plan. The cluster has been running every engine image under Apptainer the whole time. The
+  lesson is not about containers: **a blocker written once stops being re-read**, and this one named a
+  tool rather than a capability. "One container per task" is the requirement; podman was an implementation
+  of it that we had quietly promoted to a dependency. The reasons in `BLOCKED` now name what is missing
+  (SIF conversion before the allocation, an adapter for harnesses that drive a Docker daemon) and the unit
+  test fails if subuid or podman is cited again.
+
+  **Correction, same day, and the more useful half.** I wrote the above after reading the `BLOCKED` strings
+  and not ADR-034 itself. The ADR had already considered Apptainer and rejected it for a *second* reason:
+  a swapped runtime "would produce numbers that no longer compare with the leaderboards those benchmarks
+  exist for". That reason is sound and survives. So the lesson is not only "a blocker stops being re-read" -
+  it is that **a summary of a decision loses the strongest objection first**, because the weak reason
+  (no subuid) is concrete and the strong one (comparability) is conditional. ADR-035 answers the real
+  objection: same image by digest, unsupported tasks named rather than scored zero, and
+  `tasks_executable / tasks_total` carried next to any score.
+
+- **2026-12-12, the fix that would have broken the honesty rule.** AA-LCR self-judges by default and is
+  labelled not comparable. The obvious improvement - serve a judge model locally - would have flipped
+  `comparable` to true and blanked the caveat, because the code read "a judge was supplied" as "the
+  published judge". A local 8B judge would then have published an AA-LCR score. The general shape:
+  **a caveat conditioned on the mechanism rather than on the claim disappears exactly when someone
+  improves the mechanism.** `judge_label()` now ties comparability to *which* model judged, and the result
+  records it. The reproducing test came first and fails on the old code.
+
+- **2026-12-12, 16-bit is a capacity answer, not a schedule.** 120B at BF16 is ~223 GiB of weights against
+  a 144 GiB MI350P. It does not fit, and spreading it over both cards would compare a two-GPU run with
+  one-GPU runs - a different measurement wearing the same label. The precision ladder on this hardware is
+  **8-bit against 4-bit**. FP8 is ~112 GiB, leaving roughly 32 GiB for KV cache, which has to be checked
+  before `BENCH_CTX=131072` is trusted rather than assumed.
+
+- **2026-12-12, a module name is a silent dependency.** `module load apptainer/1.2.5` worked on one FAE
+  cluster and is wrong on this one, where the tool owns a modulepath and is loaded as `module use
+  /home/modules/tools/apptainer/` then `module load 1.2.5`. Under `2>/dev/null` the wrong name fails
+  quietly; the first symptom is `apptainer: command not found` from a job script, after the queue wait,
+  with no mention of modules. Both forms are now tried everywhere through one shared `$APPTAINER_LOAD`.
+  The guard matters as much as the fallback: the launcher runs under `set -eEuo pipefail`, so a bare
+  `[ -d dir ] && module use dir` exits the launcher on precisely the clusters the fallback is for.
+
+- **2026-12-12, judging is a phase, not a second server.** The obvious way to stop AA-LCR self-judging is
+  to serve a judge beside the model under test. It does not fit: one MI350P is already holding ~124 GiB,
+  and the serving path allows one server per node by design (B-1a, written after a second run removed the
+  first one’s server). Splitting generate from judge costs one file on disk and buys three things -
+  one GPU under load at a time, a judge that cannot be confused with the model under test, and a re-judge
+  that never repeats the ~2 h of generation. The generate phase deliberately returns **no** `scores` key:
+  an empty score and a zero render the same way downstream, which is the mistake campaign 10777 made.
+
+- **2026-12-16, the readiness cap was two constants, and the smaller one was in the expensive path.**
+  Job 11035 was killed at 25 min with the engine at 41/65 shards and no error in 717 log lines: a 120B FP8
+  checkpoint is ~112 GiB over shared storage and takes ~36 min to load cold. Two caps existed and neither
+  was a setting - 25 min in `oif-amd.sh`'s smoke and **20 min** in `oif-bench.sh`'s `wait_ready`, which is
+  the campaign path. So the obvious fix, releasing the `afterok` dependency on the waiting campaign, would
+  have spent an MI350P allocation to fail five minutes sooner than the 1h smoke did. Both are now
+  `SERVE_WAIT_S` / `BENCH_READY_TIMEOUT_S`, defaulting to 70 and 60 min, and a test asserts the serve cap
+  fits inside its own Slurm wall. Two things worth keeping: a timeout and a crash are not the same failure
+  and must not print the same report - `wait_ready` returns immediately when the engine dies, so a generous
+  cap only ever bounds a LOADING engine and costs nothing; and the blocked job's stated reason
+  (`DependencyNeverSatisfied`) named the mechanism, not the cause, which is a good way to fix the wrong thing.
+
+- **2026-12-13, sysfs cannot see a network namespace.** The container selftest listed interfaces with
+  `ls /sys/class/net` and reported a network leak on job 11010: four host NICs visible inside a
+  container started with `--net --network none`. There was no leak. sysfs shows the interfaces of the
+  namespace that MOUNTED it, so a container inheriting the host's `/sys` lists the host's NICs from
+  inside a perfectly isolated netns. `/proc/net/dev` resolves per-netns on every read and showed `lo`
+  alone. Proven directly: `unshare --user --map-root-user --net` gives `SYS=enp200s0f0 ... lo` and
+  `PROCDEV=lo` in the same shell. Two consequences worth more than the fix. First, I deleted the
+  `no_default_route` check for "passing on a leaking container" - it read `/proc`, so it was the one
+  check in the pair that was measuring the real thing, and I removed the correct check and kept the
+  broken one. Second, "the sandbox is broken" and "my instrument is broken" produce the same log line;
+  the only way to tell them apart is to test the instrument against a case whose answer is already
+  known, which is what the `unshare` one-liner was.
+
+- **2026-12-12, a check that crashes is a check that passes.** `test_bench_sandbox.sh` asserted that
+  `bench/sandbox.py` imports nothing outside the standard library. It did so with
+  `sys.stdlib_module_names`, which arrived in Python 3.10; the cluster runs 3.9, so the check raised
+  `AttributeError` on every cluster run - and the traceback went to `2>/dev/null`, leaving empty stdout,
+  which compared equal to "no third-party imports". The assertion had never once run there. This is
+  exactly the defect `bench/sandbox.py`'s own selftest was rewritten to avoid ("four checks reported pass
+  having executed nothing"), reappearing one level up, in the tests that guard it. Two rules fall out.
+  **Never discard a checker's stderr** - a tool that cannot run must fail the assertion, not satisfy it.
+  And **a predicate must assert something positive that was produced**, not the absence of a marker,
+  because absence is also what nothing looks like. The replacement, `tests/unit/stdlib_only.py`, was then
+  wrong a second way worth keeping: it resolved each import and accepted anything under the interpreter's
+  stdlib path, but `site-packages` lives **inside** that path on both platforms
+  (`.../Lib/site-packages`, `/usr/lib64/python3.9/site-packages`), so it called a file importing numpy
+  clean. A verification that has never been shown to fail has not been verified; it was pointed at a
+  numpy import on both hosts before being believed.
+
+- **2026-12-12, the login node cannot run what it builds.** Apptainer there is not setuid and the node has
+  no `squashfuse`, so there is no way to mount a SIF's squashfs: `apptainer build` succeeds and
+  `apptainer exec` fails with `while mounting image /proc/self/fd/5: squashfuse not found`, a message that
+  names an internal file descriptor and sends the reader to the image. B-7 already knew this - the
+  `versions` probe is queued on a compute node for exactly this reason - but the knowledge lived inside
+  one function, so it had to be rediscovered before ADR-035 could be built. **A constraint recorded only
+  as a workaround gets rediscovered**; it is now a translated error (`explain_apptainer`) and a line in
+  ADR-035's consequences. It also decides the shape of the work: convert on the login node, execute in the
+  allocation - and the escape hatch, if a compute node ever says the same, is `--format sandbox`, an
+  extracted directory that needs no squashfs.
+
+- **2026-12-12, a subset score needs a different name, not a footnote.** ADR-034 rejected an Apptainer
+  substitute because a swapped runtime "would produce numbers that no longer compare with the leaderboards
+  those benchmarks exist for". Isolation turned out to be the easy half of answering that; the arithmetic
+  is the half that gets lied about. If 61 of 80 tasks can run, a `comparable: false` flag beside a key
+  still called `resolve_rate` will be dropped by the first table that renders it. So the key itself
+  changes - `resolve_rate_subset` - and a reader who compares the wrong pair has to do it on purpose. The
+  same move as `judge_label` (comparability is a claim about *which* judge) and as the floor warning. And
+  the task that could not run is `unsupported` with a reason, never `passed: false`: the constructor
+  raises on that combination, because scoring it zero blames the model for a property of our cluster.
