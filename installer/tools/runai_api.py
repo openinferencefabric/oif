@@ -13,6 +13,9 @@ never printed. Commands:
   departments                            print each department's default node pool order
   pool-order POOL...                     make POOL... the departments' default node pool order (projects without an
                                          order of their own inherit it), print each department's order
+  pool-policy POOL...                    make POOL... the default node pools of each workload type's cluster-scope
+                                         policy (UI, CLI and API submissions in every department, also later ones)
+  pool-policies                          print each workload type's cluster-scope default node pools (- when unset)
   admin EMAIL                            make EMAIL a System administrator with the password in RUNAI_NEW_PASSWORD
   template FILE                          create or update the workload template in FILE (JSON)
   templates                              list the workload templates (name, kind)
@@ -294,6 +297,71 @@ def pool_order(token: str, order: list) -> None:
         print(f"department {d.get('name')} default node pools {','.join(order)}")
 
 
+# T-146 R7 (run-ai#3945): the cluster-scope policy of each Run:ai workload type, where its default node pools sit
+# (a distributed workload has them per role). oif's types only: no NIM services; the fallback policy is not documented.
+POLICY_POOLS = {"workspaces": [()], "trainings": [()], "inferences": [()], "distributed-inferences": [()],
+                "distributed": [("master",), ("worker",)]}
+POLICY_NAME = "oif-default-node-pools"   # used only when the cluster has no policy of that type yet
+
+
+def cluster_policy(token: str, kind: str, cluster: str) -> dict | None:
+    """The cluster-scope policy of one workload type as GET returns it, None when there is none."""
+    status, out = call("GET", f"/api/v2/policy/{kind}?scope=cluster&clusterId={cluster}&noCreationMode=true", token=token)
+    if status == 404:
+        return None
+    if status != 200 or not isinstance(out, dict):
+        sys.exit(f"GET {kind} policy: HTTP {status} {out}")
+    return out
+
+
+def policy_pools(policy: dict | None, kind: str) -> list:
+    """The default node pools of each role in a policy, one entry per role (None where unset)."""
+    defaults = ((policy or {}).get("policy") or {}).get("defaults") or {}
+    found = []
+    for path in POLICY_POOLS[kind]:
+        d = defaults
+        for key in path:
+            d = d.get(key) or {}
+        found.append(d.get("nodePools"))
+    return found
+
+
+def pool_policy(token: str, order: list) -> None:
+    """Make ORDER the default node pools of every workload type's cluster-scope policy (T-146 R7). Covers workloads
+    submitted from the Run:ai UI, CLI or API in any department, also ones created after install; the rest of an
+    existing policy is kept. Pods created with kubectl do not read policies: they follow the departments' order
+    (pool_order), which policies override for the types they cover."""
+    cluster = clusters(token)[0]["uuid"]
+    for kind, paths in POLICY_POOLS.items():
+        current = cluster_policy(token, kind, cluster)
+        if policy_pools(current, kind) != [order] * len(paths):
+            body = {k: v for k, v in ((current or {}).get("policy") or {}).items()
+                    if k in ("defaults", "rules", "imposedAssets") and v is not None}
+            defaults = body.setdefault("defaults", {})
+            for path in paths:
+                d = defaults
+                for key in path:   # a role GET returns as null becomes an object
+                    if not isinstance(d.get(key), dict):
+                        d[key] = {}
+                    d = d[key]
+                d["nodePools"] = order
+            name = ((current or {}).get("meta") or {}).get("name") or POLICY_NAME
+            status, out = call("PUT", f"/api/v2/policy/{kind}",
+                               {"meta": {"scope": "cluster", "clusterId": cluster, "name": name}, "policy": body}, token)
+            if status not in (200, 201, 202):
+                sys.exit(f"{kind} policy: HTTP {status} {out}")
+            if policy_pools(cluster_policy(token, kind, cluster), kind) != [order] * len(paths):
+                sys.exit(f"{kind} policy: default node pools not {','.join(order)} after the update")
+        print(f"{kind} policy default node pools {','.join(order)}")
+
+
+def pool_policies(token: str) -> None:
+    cluster = clusters(token)[0]["uuid"]
+    for kind in POLICY_POOLS:
+        pools_ = policy_pools(cluster_policy(token, kind, cluster), kind)
+        print(kind, " ".join(",".join(p) if p else "-" for p in pools_))
+
+
 def departments(token: str) -> None:
     for d in all_departments(token):
         print(f"{d.get('name')} {','.join(d.get('defaultNodePools') or ['-'])}")
@@ -446,6 +514,10 @@ def main() -> None:
         departments(token)
     elif cmd == "pool-order" and len(sys.argv) >= 3:
         pool_order(token, sys.argv[2:])
+    elif cmd == "pool-policy" and len(sys.argv) >= 3:
+        pool_policy(token, sys.argv[2:])
+    elif cmd == "pool-policies" and len(sys.argv) == 2:
+        pool_policies(token)
     elif cmd == "admin" and len(sys.argv) == 3:
         admin(token, sys.argv[2])
     elif cmd == "template" and len(sys.argv) == 3:

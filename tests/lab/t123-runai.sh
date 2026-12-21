@@ -57,11 +57,14 @@ wait_for "both test pods running" 300 5 bash -c "$(declare -p NS KCFG); [ \"\$(k
 check "pod in pool nvidia runs on the NVIDIA node (${HOST_nvidia:-?})" bash -c "[ '$(node_of gpu-quota-test)' = '${HOST_nvidia:-}' ]"
 check "pod in pool amd runs on the AMD node (${HOST_amd:-?})" bash -c "[ '$(node_of amd-quota-test)' = '${HOST_amd:-}' ]"
 NODE_POOL=nvidia render "$OIF_HOME/platform/runai/quota-test.yaml" | sed 's/name: gpu-quota-test$/name: gpu-quota-test-2/' | kc apply -f - >/dev/null
-# an NVIDIA GPU asked for in pool amd: no node of that pool has one, so it must never be placed
-NODE_POOL=amd render "$OIF_HOME/platform/runai/quota-test.yaml" | sed 's/name: gpu-quota-test$/name: wrong-pool/' | kc apply -f - >/dev/null
+# an NVIDIA GPU asked for in pool amd: no node of that pool has one. Since T-140 webhook oif-vendor-pool refuses it at
+# creation; without the webhook it must never be placed
+WRONG=$(NODE_POOL=amd render "$OIF_HOME/platform/runai/quota-test.yaml" | sed 's/name: gpu-quota-test$/name: wrong-pool/' | kc apply -f - 2>&1)
 sleep 45
 check "a second pod in pool nvidia waits (quota 1 used)" bash -c "[ '$(phase gpu-quota-test-2)' = Pending ]"
-check "an NVIDIA GPU asked for in pool amd is never placed" bash -c "[ '$(phase wrong-pool)' = Pending ] && [ -z '$(node_of wrong-pool)' ]"
+echo "        NVIDIA GPU in pool amd: $(cut -c1-140 <<< "$WRONG")"
+check "an NVIDIA GPU asked for in pool amd is refused or never placed" bash -c \
+  "grep -q 'vendor-pool.oif.ai' <<< \"\$1\" || { [ '$(phase wrong-pool)' = Pending ] && [ -z '$(node_of wrong-pool)' ]; }" _ "$WRONG"
 echo "        waiting reason: $(kc -n "$NS" get events --field-selector involvedObject.name=gpu-quota-test-2 -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' | tail -1 | cut -c1-140)"
 kc -n "$NS" delete pod gpu-quota-test gpu-quota-test-2 amd-quota-test wrong-pool --wait=false >/dev/null 2>&1
 
@@ -70,6 +73,9 @@ echo "T-125 one job, one vendor"
 ORDER=$(gpu_pool_order | tr ' ' ',')
 DEPTS=$(runai_api departments); sed 's/^/        /' <<< "$DEPTS"
 check "every department's default node pools are $ORDER" bash -c "[ -n '$DEPTS' ] && ! grep -v ' $ORDER\$' <<< '$DEPTS' | grep -q ."
+POLICIES=$(runai_api pool-policies); sed 's/^/        /' <<< "$POLICIES"
+check "every workload type's cluster policy defaults to node pools $ORDER (T-146 R7)" bash -c \
+  "[ \"\$(wc -l <<< '$POLICIES')\" = 5 ] && ! grep -vE '^[a-z-]+( $ORDER)+\$' <<< '$POLICIES' | grep -q ."
 kc -n "$NS" delete job t125-two-pods --ignore-not-found --wait=true >/dev/null 2>&1
 render "$OIF_HOME/tests/lab/t125-job.yaml" | kc apply -f - >/dev/null
 JOBSEL="-n $NS get pods -l app.kubernetes.io/part-of=oif-t125"

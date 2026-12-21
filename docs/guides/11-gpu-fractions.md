@@ -55,7 +55,7 @@ AMD GPUs: see [guide 13](13-amd-gpu-fractions.md) (T-126; soft memory isolation)
 
    ![The training form: one GPU device with GPU fractioning on at 50 % of the device, 0.50 GPUs in total, node pools nvidia, amd, default.](img/11-form.png)
 
-   The pools listed are the project's default order: on a multi-node cluster oif sets `nvidia`, `amd`, `default` for every department and projects inherit it (T-125, [guide 12](12-one-job-one-vendor.md)).
+   The pools listed are the project's default order: on a multi-node cluster oif sets `nvidia`, `amd`, `default` for every department and projects inherit it (T-125), and as the default of each workload type's cluster policy (T-146 R7, [guide 12](12-one-job-one-vendor.md)).
 
 4. Submit a second one the same way, and a third.
 
