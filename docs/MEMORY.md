@@ -382,3 +382,19 @@ P1.4 (T-130+) is defined and ready to start after P1.3 checkpoint (or in paralle
   worth keeping is not the formula: it is that **two constants had already been found too small in the
   same suite**, and nobody went looking for the third. The remaining ones are worth an audit before a
   campaign, not after.
+
+- **2026-12-21, a test that accepts any refusal defends nothing.** `test_dynamo_sglang_rocm.sh` asserts
+  that `build.sh` refuses an Instinct base, because on the W7900 that base builds, pushes and smoke-tests
+  green on a CPU and only fails at model load with no gfx1100 kernels. The first version asserted a
+  non-zero exit. Deleting the Instinct filter still passed it: the run fell through to the free-space
+  check and died there, for an unrelated reason, having already decided to clone the fork. The test now
+  asserts the expected *reason*. Same shape as the arrangement that let `gpu_busy` report a busy GPU as
+  free: a check whose failure is indistinguishable from success. Worth asking of any negative test -
+  **what else makes it pass?**
+- **2026-12-21, a hardcoded empty string is not a missing value.** `oif bench` mapped NVIDIA's two SGLang
+  stacks to a literal `""`, and then skipped them with "no NVIDIA image pinned in versions.env" - naming
+  a file where adding a pin would have changed nothing. A four-stack A6000 campaign would have measured
+  two. `test_bench_gpus.sh` had the gap written in as an expectation (`"cuda-vllm cuda-dyn []"`), so the
+  tests were not silent about it, they were defending it. Two habits come out of it: a case arm that
+  resolves to a literal where every sibling reads a variable is a bug, not a configuration; and a stack
+  the caller **named** is now fatal when it has no image, while a default list still only skips.
