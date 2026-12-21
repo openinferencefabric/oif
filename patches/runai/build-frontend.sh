@@ -22,7 +22,7 @@ echo "== image $NEW_IMAGE from $BASE_IMAGE"
 cp "/src/crane-$CRANE_VERSION.tgz" crane.tgz
 echo "$CRANE_SHA256  crane.tgz" | sha256sum -c -
 tar -xzf crane.tgz crane
-mkdir -p /tmp/layer/usr/share/nginx && cp -r dist /tmp/layer/usr/share/nginx/html
+mkdir -p /tmp/layer/usr/share/nginx && cp -R dist /tmp/layer/usr/share/nginx/html
 tar -C /tmp/layer --owner=0 --group=0 -cf /tmp/layer.tar usr
 ./crane append --platform linux/amd64 --base "$BASE_IMAGE" --new_layer /tmp/layer.tar --new_tag "$NEW_IMAGE" --output /out/frontend.tar
 sha256sum /out/frontend.tar

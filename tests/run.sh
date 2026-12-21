@@ -11,7 +11,8 @@ if [ "${1:-}" != unit ]; then
   if command -v shellcheck >/dev/null; then
     echo "== shellcheck"
     shellcheck -x -S warning oif installer/lib/*.sh installer/stages/*.sh tests/*.sh tests/unit/*.sh tests/host/*.sh tests/lab/*.sh \
-      patches/*/*.sh platform/kubernetes/*.sh && echo "   ok" || fail=1
+      patches/*/*.sh platform/kubernetes/*.sh \
+      bench/*.sh bench/amd-fae/*.sh images/*.sh images/*/*.sh && echo "   ok" || fail=1
   else
     echo "== shellcheck not installed: skipped (CI runs it)"
   fi

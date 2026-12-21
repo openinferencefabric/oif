@@ -15,8 +15,9 @@ out=$(bench)
 grep -q "another oif bench is running on this node (PID 4242)" <<< "$out" || fail "second run refused with the holder's PID: $out"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 
-# lock free: the run goes past the lock (and stops at the next check, sudo, when the test is not root)
+# lock free: the run goes past the lock and stops at a later check, which depends on the machine: the container
+# runtime (none installed, or docker without root, as on the CI runner) or, further on, the GPU list
 out=$(bench)
 grep -q "another oif bench" <<< "$out" && fail "a free lock refused the run: $out"
-[ "$(id -u)" = 0 ] || grep -q "run with sudo" <<< "$out" || fail "past the lock: $out"
+grep -qE "no container runtime|the docker runtime needs sudo|no AMD or NVIDIA GPU found" <<< "$out" || fail "past the lock: $out"
 finish
