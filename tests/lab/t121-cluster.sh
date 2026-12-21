@@ -20,7 +20,7 @@ FAILS=0; N=0
 check() { N=$((N + 1)); if "${@:2}" >/dev/null 2>&1; then echo "  PASS  $1"; else echo "  FAIL  $1"; FAILS=$((FAILS + 1)); fi; }
 nodes_ready() { [ "$(kc get nodes --no-headers | awk '$2 == "Ready"' | wc -l)" = "$1" ]; }
 role_count() { [ "$(kc get nodes -l node-role.kubernetes.io/control-plane --no-headers | wc -l)" = "$1" ]; }
-api_at() { curl -fsk -m 5 "https://$1:6443/readyz" | grep -qx ok; }
+api_at() { grep -qx ok <<< "$(curl -fsk -m 5 "https://$1:6443/readyz")"; }
 static_pods_running() { [ "$(kc -n kube-system get pods --no-headers | awk -v p="^$1-" '$1 ~ p && $3 == "Running"' | wc -l)" = "$2" ]; }
 holder() { kc -n kube-system get lease plndr-cp-lock -o jsonpath='{.spec.holderIdentity}'; }
 

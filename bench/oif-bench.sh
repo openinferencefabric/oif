@@ -237,7 +237,11 @@ gpu_busy() {
   if command -v fuser >/dev/null; then
     fuser "$DEVNODE" >/dev/null 2>&1; return $?
   elif command -v rocm-smi >/dev/null; then
-    rocm-smi --showpids 2>/dev/null | grep -qE "^[0-9]+[[:space:]]"; return $?
+    # `<<<` and not a pipe: under pipefail `rocm-smi | grep -q` returns 141 when the
+    # match is early enough to SIGPIPE rocm-smi, so a GPU that IS busy reports free -
+    # the one direction this check must never fail in (B-1b), on the one path that
+    # exists for clusters without fuser.
+    grep -qE "^[0-9]+[[:space:]]" <<< "$(rocm-smi --showpids 2>/dev/null)"; return $?
   fi
   return 1
 }
@@ -497,7 +501,10 @@ wait_ready() {
     else
       [ -n "$(ct ps -q -f name=oifb-srv)" ] || return 1
     fi
-    if curl -sf "http://127.0.0.1:$PORT/v1/models" 2>/dev/null | grep -q "\"$m\"" \
+    # same pipefail race as gpu_busy: piped, a model that IS listed can report 141 and
+    # the server stays "not ready" until the cap expires. curl failing still fails the
+    # check - it prints nothing, so grep finds nothing.
+    if grep -q "\"$m\"" <<< "$(curl -sf "http://127.0.0.1:$PORT/v1/models" 2>/dev/null)" \
        && curl -sf "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
             -d "{\"model\":\"$m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}" >/dev/null 2>&1; then
       echo $(( $(date +%s) - t0 )); return 0

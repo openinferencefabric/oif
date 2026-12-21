@@ -114,7 +114,7 @@ VER
 
   # The SIF name must be what bench/oif-bench.sh derives from the docker ref,
   # or it pulls a second 21 GB copy.
-  local sif="$ROOT/images/$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif"
+  local sif; sif="$ROOT/images/$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif"
   if [ -f "$sif" ]; then
     say "image present: $sif ($(du -h "$sif" | cut -f1))"
   else
@@ -173,7 +173,7 @@ cmd_refresh() {
     pinned=$ref
   fi
 
-  local sif="$ROOT/images/$(printf '%s' "$pinned" | tr '/:' '__').sif"
+  local sif; sif="$ROOT/images/$(printf '%s' "$pinned" | tr '/:' '__').sif"
   if [ -f "$sif" ]; then
     say "already have this exact image: $sif"
   else
@@ -208,7 +208,7 @@ cmd_refresh() {
 cmd_versions() {
   load_apptainer
   [ -n "$VLLM_IMAGE" ] || die "set BENCH_VLLM_IMAGE"
-  local sif="$ROOT/images/$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif"
+  local sif; sif="$ROOT/images/$(printf '%s' "$VLLM_IMAGE" | tr '/:' '__').sif"
   [ -f "$sif" ] || die "no SIF for $VLLM_IMAGE - run refresh"
   mkdir -p "$ROOT/logs"
   local probe="$ROOT/.versions-probe.py"
@@ -517,7 +517,7 @@ cmd_status() {
   for l in "$ROOT"/logs/dl-*.log; do
     [ -e "$l" ] || continue
     printf '   %-46s %s\n' "$(basename "$l" .log | sed s/^dl-//)" \
-      "$(pgrep -f "$(basename "$l" .log | sed s/^dl-// | tr '_' '/')" >/dev/null && echo running || echo done)"
+      "$(pgrep -f "$(basename "$l" .log | sed s/^dl-// | tr '_' '/')" >/dev/null && echo running || echo "done")"
   done
   say "models cached"
   find "$ROOT/hf/hub" -maxdepth 1 -name 'models--*' -printf '   %f\n' 2>/dev/null

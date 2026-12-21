@@ -19,7 +19,7 @@ check() { N=$((N + 1)); if "${@:2}" >/dev/null 2>&1; then echo "  PASS  $1"; els
 node_alloc() { kc get node "$1" -o jsonpath="{.status.allocatable.${2//./\\.}}"; }
 pod_on() {   # namespace pod: the node it ran on
   kc -n "$1" get pod "$2" -o jsonpath='{.spec.nodeName}'; }
-pod_done() { kc -n "$1" get pod "$2" -o jsonpath='{.status.phase}' | grep -qE 'Succeeded|Failed'; }
+pod_done() { grep -qE 'Succeeded|Failed' <<< "$(kc -n "$1" get pod "$2" -o jsonpath='{.status.phase}')"; }
 
 INV=$(gpu_inventory)
 NV=$(awk '$3 == "nvidia"' <<< "$INV" | wc -l); AMD=$(awk '$3 == "amd"' <<< "$INV" | wc -l)

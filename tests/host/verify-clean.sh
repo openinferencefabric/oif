@@ -40,9 +40,9 @@ for u in kubelet containerd oif-install oif-resume oif-conntrack-reaper; do
   case "$s$a" in *enabled*|active*) trace "service $u: $s, $a" ;; esac
 done
 echo "Kernel and network"
-swapon --show=NAME --noheadings | grep -q . && clean "swap on: $(swapon --show=NAME --noheadings | xargs)" \
+grep -q . <<< "$(swapon --show=NAME --noheadings)" && clean "swap on: $(swapon --show=NAME --noheadings | xargs)" \
   || { grep -qE '^[^#].*\sswap\s' /etc/fstab && trace "swap is in /etc/fstab but off (a reboot or 'swapon -a' turns it on)" || info "no swap configured"; }
-for m in br_netfilter vfio_pci; do lsmod | grep -q "^$m " && info "module $m loaded (unloads at the next reboot)"; done
+for m in br_netfilter vfio_pci; do grep -q "^$m " <<< "$(lsmod)" && info "module $m loaded (unloads at the next reboot)"; done
 ifs=$(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(cali|vxlan\.calico|tunl0|kube-ipvs0|cni0|flannel)')
 [ -n "$ifs" ] && trace "$(wc -l <<< "$ifs") Kubernetes network interfaces ($(head -3 <<< "$ifs" | xargs) ...)"
 va=$(ip -o -4 addr show | awk '$2 != "lo" && $4 ~ /\/32$/ {print $4 " on " $2}')

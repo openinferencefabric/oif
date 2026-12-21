@@ -110,7 +110,7 @@ log_has() {   # text: in fractiond's log within 10 s (the first lines can lag th
 reapplied() { grep 're-applying' <<< "$(fdlogs)" | grep -Ec "pod.{0,3}$1" >/dev/null; }   # text (pod=x) or JSON ("pod":"x")
 not_reapplied() { ! reapplied "$1"; }
 no_min() { ! grep -q "$GPU/vram [1-9]" <<< "$(ctr_file capped dmem.min)"; }
-refused() { echo "$EV" | grep -q 'has no dmem VRAM region'; }
+refused() { grep -q 'has no dmem VRAM region' <<< "$EV"; }
 
 echo "== 1. readiness"
 ds "$AMD_NODE"
