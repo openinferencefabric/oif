@@ -52,7 +52,12 @@ def cdi_has(uuid):
 
 gpus, nv = [], None
 for d in sorted(glob.glob(f"{HOST}/sys/bus/pci/devices/*")):
-    if not rd(f"{d}/class").startswith("0x03"):
+    # PCI class 0x03 is "display controller" and 0x12 is "processing
+    # accelerator". A datacentre part has no display engine and reports 0x12:
+    # the MI350P is 0x120000, so a 0x03-only filter finds no GPU at all on an
+    # Instinct node and the run dies with "no AMD or NVIDIA GPU found". The
+    # W7900 and A6000 are 0x03 because they drive monitors; both classes count.
+    if not rd(f"{d}/class").startswith(("0x03", "0x12")):
         continue
     vendor = VENDORS.get(rd(f"{d}/vendor"))
     if not vendor:

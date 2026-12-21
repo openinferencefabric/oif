@@ -34,7 +34,7 @@ running() { [ "$(phase "$1" "$2")" = Running ]; }
 reason() { kc -n "$1" get events --field-selector involvedObject.name="$2" -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null; }
 refused() {   # namespace pod resource: Pending, on no node, with 0006's reason for that resource
   [ "$(phase "$1" "$2")" = Pending ] && [ -z "$(kc -n "$1" get pod "$2" -o jsonpath='{.spec.nodeName}')" ] \
-    && reason "$1" "$2" | grep -q "free $3 of the 1 requested; its other free GPUs are another vendor's"; }
+    && grep -q "free $3 of the 1 requested; its other free GPUs are another vendor's" <<< "$(reason "$1" "$2")"; }
 gone() { kc -n "$1" delete pod "${@:2}" --ignore-not-found --wait=true >/dev/null 2>&1; }
 cleanup() { gone "$A" t116-hold-nv t116-hold-amd; gone "$C" t116-nv t116-amd t116-nv-ok; }
 trap cleanup EXIT
