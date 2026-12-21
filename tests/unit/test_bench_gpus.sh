@@ -53,13 +53,19 @@ eq "$(sed -n 2p "$SANDBOX/gpu.csv" | cut -d, -f2-)" "97.0,40000.0,250.5,71.0,,18
 # tree, and the end-of-point check stops the run for "another program". The sampler waits for nvidia-smi to exit.
 pgrep -f "nvidia-smi.*GPU-1111-aaaa" >/dev/null && fail "nvidia-smi still running when the sampler has exited"
 
-# oif-bench.sh picks each stack's image by the GPU's vendor; SGLang has no NVIDIA image here (skipped)
+# oif-bench.sh picks each stack's image by the GPU's vendor. Every stack now resolves
+# to a versions.env VARIABLE on both vendors; the one empty value left is AMD's
+# dynamo-sglang, which is empty because T-212 has not built that image yet - not
+# because the arm is a literal, which is what NVIDIA:sglang used to be. Each variable
+# is stubbed, including the ones expected to be empty: left unset, this would read the
+# real pin out of versions.env and assert nothing (tests/unit/test_bench_stacks.sh).
 die() { echo "die: $*"; }
 eval "$(sed -n '/^image_of() {/,/esac; }/p' "$ROOT/bench/oif-bench.sh")"
 BENCH_VLLM_IMAGE=rocm-vllm; DYNAMO_ROCM_IMAGE=rocm-dyn; BENCH_SGLANG_IMAGE=rocm-sgl; DYNAMO_SGLANG_ROCM_IMAGE=""
 BENCH_VLLM_CUDA_IMAGE=cuda-vllm; DYNAMO_CUDA_IMAGE=cuda-dyn
-VENDOR=AMD;    eq "$(image_of vllm-rs) $(image_of dynamo-vllm) $(image_of sglang)" "rocm-vllm rocm-dyn rocm-sgl" "AMD images:"
-VENDOR=NVIDIA; eq "$(image_of vllm-api4) $(image_of dynamo-vllm) [$(image_of sglang)]" "cuda-vllm cuda-dyn []" "NVIDIA images:"
+BENCH_SGLANG_CUDA_IMAGE=cuda-sgl; DYNAMO_SGLANG_CUDA_IMAGE=cuda-dyn-sgl
+VENDOR=AMD;    eq "$(image_of vllm-rs) $(image_of dynamo-vllm) $(image_of sglang) [$(image_of dynamo-sglang)]" "rocm-vllm rocm-dyn rocm-sgl []" "AMD images (dynamo-sglang awaits T-212):"
+VENDOR=NVIDIA; eq "$(image_of vllm-api4) $(image_of dynamo-vllm) $(image_of sglang) $(image_of dynamo-sglang)" "cuda-vllm cuda-dyn cuda-sgl cuda-dyn-sgl" "NVIDIA images:"
 # build.sh: the CUDA build is the same script with --device cuda; anything else is refused before any work
 out=$(bash "$ROOT/images/dynamo-vllm-rocm/build.sh" --device xpu 2>&1); rc=$?
 eq "$rc $out" "2 --device is rocm or cuda" "build.sh --device xpu:"
